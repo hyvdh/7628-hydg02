@@ -32,6 +32,11 @@ static float cur_lat, cur_lon;
 static struct tm fix_tm;
 static uint64_t fix_epoch_ms;
 
+/* RMC 时间 (与定位状态解耦: 状态 V 无定位时时间依然有效,
+ * clk_sync 只需要时间 — 无卫星定位也能校时, 修复 1970 问题) */
+static struct tm time_tm;
+static uint8_t time_valid;
+
 /* 可选上报项 */
 static int16_t cur_alt_dm;		/* 0.1m, Tag 0x33 */
 static uint8_t have_alt;
@@ -126,6 +131,23 @@ static void parse_rmc(const char *line)
 	field_copy(nmea_field(line, 7), f_speed, sizeof(f_speed));
 	field_copy(nmea_field(line, 8), f_course, sizeof(f_course));
 	field_copy(nmea_field(line, 9), f_date, sizeof(f_date));
+
+	/* 时间与定位解耦: 状态 V (无定位) 时 RMC 时间字段依然有效
+	 * — 只要时间+日期可解析就记录, 供 clk_sync 校时 */
+	if (sscanf(f_time, "%02d%02d%02d", &hh, &mm, &ss) == 3 &&
+	    sscanf(f_date, "%02d%02d%02d", &dd, &mon, &yy) == 3) {
+		struct tm t;
+
+		memset(&t, 0, sizeof(t));
+		t.tm_year = yy + 100;
+		t.tm_mon = mon - 1;
+		t.tm_mday = dd;
+		t.tm_hour = hh;
+		t.tm_min = mm;
+		t.tm_sec = ss;
+		time_tm = t;
+		time_valid = 1;
+	}
 
 	if (f_status[0] != 'A') {
 		if (fix_valid)
@@ -295,10 +317,17 @@ void gps_get_position(float *lat, float *lon,
 
 int gps_get_time(struct tm *tm)
 {
-	if (!fix_valid)
+	/* 不要求定位有效: RMC 状态 V 时时间也可用 (1970 修复) */
+	if (!time_valid)
 		return -1;
-	*tm = fix_tm;
+	*tm = time_tm;
 	return 0;
+}
+
+/* 最近 RMC 的 A/V 状态 (时间可信度: V=模块 RTC 陈旧风险) */
+int gps_get_fix_status(void)
+{
+	return time_valid ? (fix_valid ? 1 : 0) : -1;
 }
 
 /* === 初始化 === */

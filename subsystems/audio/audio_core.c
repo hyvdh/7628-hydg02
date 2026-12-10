@@ -1,4 +1,5 @@
 #include <subsystems/audio.h>
+#include <subsystems/trigger.h>
 #include <pal/sysio.h>
 #include <common/tlv.h>
 #include <common/sm3.h>
@@ -13,125 +14,20 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <errno.h>
 
-#define MP3_MAX 3
+#define SLOT_MAX		6	/* V3.1.6 6.2/6.3 槽位(匹配码) 1..6 */
 #define MP3_DIR_SZ 128
+#define AUD_SOFT_LIMIT	(3 * 1024 * 1024)	/* audio 目录软限额 3MB */
 
-static char mp3_dir[MP3_DIR_SZ];
+static char aud_dir[MP3_DIR_SZ];	/* /voice-led/audio */
 static uint8_t mp3_volume = 5;
-static int playing = 0;
 
-static int mp3_count(void)
-{
-	int n = 0, i;
-	char path[MP3_DIR_SZ + 32];
-
-	for (i = 1; i <= MP3_MAX; i++) {
-		snprintf(path, sizeof(path), "%s/mp3_%d.mp3", mp3_dir, i);
-		if (access(path, F_OK) == 0)
-			n++;
-	}
-	return n;
-}
-
-static int mp3_next_slot(void)
-{
-	int i;
-	char path[MP3_DIR_SZ + 32];
-
-	for (i = 1; i <= MP3_MAX; i++) {
-		snprintf(path, sizeof(path), "%s/mp3_%d.mp3", mp3_dir, i);
-		if (access(path, F_OK) != 0)
-			return i;
-	}
-	return -1;
-}
-
-static int mp3_slot_of(uint64_t seq)
-{
-	(void)seq;
-	return mp3_next_slot();
-}
-
-int audio_mp3_download(uint64_t seq, const char *url, const uint8_t *sm3, const char *ver)
-{
-	char path[MP3_DIR_SZ + 32];
-	int slot, ret;
-	uint8_t digest[32];
-
-	(void)ver;
-	slot = mp3_slot_of(seq);
-	if (slot < 0) {
-		printf("audio: MP3 slotbit full (3/3)\n");
-		return -1;
-	}
-
-	snprintf(path, sizeof(path), "%s/mp3_%d.mp3", mp3_dir, slot);
-	printf("audio: download MP3 → %s\n", path);
-	proto_send_progress(seq, 0x04, 0x01, 0, 0x00, NULL, 0);	/* 已接收 */
-	proto_send_progress(seq, 0x04, 0x02, 0, 0x00, NULL, 0);
-
-	ret = https_get_file(url, path, conf_get("ca_cert", ""), NULL, NULL);
-	if (ret != 200) {
-		printf("audio: downloadfailed (%d)\n", ret);
-		proto_send_progress(seq, 0x04, 0x07, 0, 0x05, NULL, 0);
-		unlink(path);
-		return -1;
-	}
-	proto_send_progress(seq, 0x04, 0x02, 100, 0x00, NULL, 0);
-
-	proto_send_progress(seq, 0x04, 0x03, 0, 0x00, NULL, 0);
-	if (sm3_file(path, digest) != 0 ||
-	    memcmp(digest, sm3, 32) != 0) {
-		printf("audio: SM3 verifyfailed\n");
-		proto_send_progress(seq, 0x04, 0x07, 0, 0x04, NULL, 0);
-		unlink(path);
-		return -1;
-	}
-	proto_send_progress(seq, 0x04, 0x03, 100, 0x00, NULL, 0);
-
-	printf("audio: MP3 savedslotbit %d ( %d/%d)\n", slot, mp3_count(), MP3_MAX);
-	proto_send_progress(seq, 0x04, 0x06, 100, 0x00, NULL, 0);
-	return 0;
-}
-
-int audio_mp3_clear(void)
-{
-	int i;
-	char path[MP3_DIR_SZ + 32];
-
-	for (i = 1; i <= MP3_MAX; i++) {
-		snprintf(path, sizeof(path), "%s/mp3_%d.mp3", mp3_dir, i);
-		unlink(path);
-	}
-	printf("audio: MP3 cleared\n");
-	return 0;
-}
-
-int audio_mp3_count(void)
-{
-	return mp3_count();
-}
-
-int audio_play_start(void)
-{
-	if (mp3_count() == 0) {
-		printf("audio: no MP3 text , noplay\n");
-		return -1;
-	}
-	playing = 1;
-	printf("audio: startplay (%d text , %d)\n", mp3_count(), mp3_volume);
-	return 0;
-}
-
-int audio_play_stop(void)
-{
-	playing = 0;
-	printf("audio: stopplay\n");
-	return 0;
-}
+/* 前置: 时长计算 (实现在播放引擎区, minimp3 之后) */
+static long wav_duration_ms(const char *path);
+static long mp3_scan_duration_ms(const char *path);
 
 void audio_set_volume(uint8_t vol)
 {
@@ -145,41 +41,334 @@ uint8_t audio_get_volume(void)
 	return mp3_volume;
 }
 
-void audio_handle_cmd(uint64_t seq, uint8_t op, const uint8_t *params, int param_len)
+/* ===== V3.1.6 6.2 槽位音频存储 =====
+ * /voice-led/audio/slot_N.wav|.mp3 + slot_N.sm3 (文字在 /voice-led/text,
+ * n32_led 模块管理); 单槽单文件, 替换时清除另一格式残留 */
+
+static void slot_path(char *buf, int sz, int slot, int is_mp3)
+{
+	snprintf(buf, sz, "%s/slot_%d.%s", aud_dir, slot,
+		 is_mp3 ? "mp3" : "wav");
+}
+
+/* 槽位音频格式: 0=wav 1=mp3 -1=无 */
+int audio_slot_format(int slot)
+{
+	char path[384];
+
+	if (slot < 1 || slot > SLOT_MAX)
+		return -1;
+	slot_path(path, sizeof(path), slot, 0);
+	if (access(path, R_OK) == 0)
+		return 0;
+	slot_path(path, sizeof(path), slot, 1);
+	if (access(path, R_OK) == 0)
+		return 1;
+	return -1;
+}
+
+/* 播放路径填充, 返回格式 (-1=无) */
+int audio_slot_path(int slot, char *buf, int sz)
+{
+	int fmt = audio_slot_format(slot);
+
+	if (fmt >= 0)
+		slot_path(buf, sz, slot, fmt);
+	else if (buf && sz > 0)
+		buf[0] = '\0';
+	return fmt;
+}
+
+/* audio 目录占用字节数 (软限额) */
+static long audio_dir_bytes(void)
+{
+	DIR *d = opendir(aud_dir);
+	struct dirent *e;
+	long total = 0;
+
+	if (!d)
+		return 0;
+	while ((e = readdir(d))) {
+		char p[384];
+		struct stat st;
+
+		if (e->d_name[0] == '.')
+			continue;
+		snprintf(p, sizeof(p), "%s/%s", aud_dir, e->d_name);
+		if (stat(p, &st) == 0 && S_ISREG(st.st_mode))
+			total += st.st_size;
+	}
+	closedir(d);
+	return total;
+}
+
+/* 格式识别 (魔数): 0=wav 1=mp3 -1=不支持 */
+static int detect_audio_format(const char *path)
+{
+	FILE *fp = fopen(path, "rb");
+	uint8_t h[12];
+
+	if (!fp)
+		return -1;
+	if (fread(h, 1, 12, fp) != 12) {
+		fclose(fp);
+		return -1;
+	}
+	fclose(fp);
+	if (memcmp(h, "RIFF", 4) == 0 && memcmp(h + 8, "WAVE", 4) == 0)
+		return 0;
+	if (memcmp(h, "ID3", 3) == 0)
+		return 1;
+	if (h[0] == 0xFF && (h[1] & 0xE0) == 0xE0)
+		return 1;
+	return -1;
+}
+
+/* 6.2.1 槽位音频下载: 临时文件 → SM3 → 格式识别 → 原子替换
+ * 失败保留旧音频; 同槽覆盖; 软限额 3MB */
+int audio_slot_download(uint64_t seq, const char *url,
+			const uint8_t *sm3, uint8_t slot)
+{
+	char tmp[384], dst[384];
+	uint8_t digest[32];
+	int fmt, ret;
+	long fsize = 0;
+
+	if (slot < 1 || slot > SLOT_MAX) {
+		printf("audio: bad slot %u\n", slot);
+		proto_send_progress(seq, 0x04, 0x07, 0, 0x01, NULL, 0);
+		return -1;
+	}
+
+	snprintf(tmp, sizeof(tmp), "%s/tmp_dl", aud_dir);
+	printf("audio: download slot %u\n", slot);
+	proto_send_progress(seq, 0x04, 0x01, 0, 0x00, NULL, 0);
+	proto_send_progress(seq, 0x04, 0x02, 0, 0x00, NULL, 0);
+
+	ret = https_get_file(url, tmp, conf_get("ca_cert", ""), NULL, NULL);
+	if (ret != 200) {
+		printf("audio: downloadfailed (%d)\n", ret);
+		proto_send_progress(seq, 0x04, 0x07, 0, 0x05, NULL, 0);
+		unlink(tmp);
+		return -1;
+	}
+	proto_send_progress(seq, 0x04, 0x02, 100, 0x00, NULL, 0);
+
+	proto_send_progress(seq, 0x04, 0x03, 0, 0x00, NULL, 0);
+	if (!sm3 || sm3_file(tmp, digest) != 0 ||
+	    memcmp(digest, sm3, 32) != 0) {
+		printf("audio: SM3 verifyfailed\n");
+		proto_send_progress(seq, 0x04, 0x07, 0, 0x04, NULL, 0);
+		unlink(tmp);
+		return -1;
+	}
+
+	/* 主板能力识别: WAV / MP3, 其他拒收 (84 阶段07 结果7F) */
+	fmt = detect_audio_format(tmp);
+	if (fmt < 0) {
+		printf("audio: unsupported format, reject\n");
+		proto_send_progress(seq, 0x04, 0x07, 0, 0x7F, NULL, 0);
+		unlink(tmp);
+		return -1;
+	}
+
+	/* 软限额 3MB (替换时旧文件不计) */
+	{
+		struct stat st;
+		long used = audio_dir_bytes();
+		long old_sz = 0;
+		int of = audio_slot_format(slot);
+
+		if (of >= 0) {
+			char p[384];
+
+			slot_path(p, sizeof(p), slot, of);
+			if (stat(p, &st) == 0)
+				old_sz = st.st_size;
+		}
+		if (stat(tmp, &st) == 0)
+			fsize = st.st_size;
+		if (used - old_sz + fsize > AUD_SOFT_LIMIT) {
+			printf("audio: soft limit exceeded\n");
+			proto_send_progress(seq, 0x04, 0x07, 0, 0x7F, NULL, 0);
+			unlink(tmp);
+			return -1;
+		}
+	}
+
+	/* 原子替换: 目标文件 + 删另一格式残留 + 存 SM3 */
+	slot_path(dst, sizeof(dst), slot, fmt);
+	if (rename(tmp, dst) != 0) {
+		printf("audio: replace failed\n");
+		proto_send_progress(seq, 0x04, 0x07, 0, 0x7F, NULL, 0);
+		unlink(tmp);
+		return -1;
+	}
+	{
+		char p[384];
+
+		slot_path(p, sizeof(p), slot, !fmt);
+		unlink(p);
+		snprintf(p, sizeof(p), "%s/slot_%d.dur", aud_dir, slot);
+		unlink(p);
+		snprintf(p, sizeof(p), "%s/slot_%d.sm3", aud_dir, slot);
+		{
+			FILE *f = fopen(p, "wb");
+
+			if (f) {
+				fwrite(sm3, 1, 32, f);
+				fclose(f);
+			}
+		}
+	}
+	/* 预生成时长缓存 (.dur): 播放时零开销反推 LED 滚动速度 */
+	{
+		long dur;
+		char p[384];
+		FILE *df;
+
+		slot_path(p, sizeof(p), slot, fmt);
+		dur = fmt == 0 ? wav_duration_ms(p) : mp3_scan_duration_ms(p);
+		if (dur > 0) {
+			snprintf(p, sizeof(p), "%s/slot_%d.dur", aud_dir, slot);
+			df = fopen(p, "w");
+			if (df) {
+				fprintf(df, "%ld\n", dur);
+				fclose(df);
+			}
+			printf("audio: slot %u duration %ldms\n", slot, dur);
+		}
+	}
+	proto_send_progress(seq, 0x04, 0x03, 100, 0x00, NULL, 0);
+	proto_send_progress(seq, 0x04, 0x06, 100, 0x00, NULL, 0);
+	printf("audio: slot %u saved (%s %ldB)\n", slot,
+	       fmt ? "mp3" : "wav", fsize);
+	return 0;
+}
+
+/* 6.2.3 清除指定槽位音频 (36=02+66): 删音频+SM3, 保留同槽文字 */
+static void audio_slot_clear(uint64_t seq, uint8_t slot)
+{
+	char p[384];
+
+	/* 82 受理确认 → 清除 → 84 最终结果 */
+	proto_send_ack(seq, 0x02, 0x03, 0x00, NULL, 0);
+	mqtt_flush_tx(online_mqtt());
+
+	slot_path(p, sizeof(p), slot, 0);
+	unlink(p);
+	slot_path(p, sizeof(p), slot, 1);
+	unlink(p);
+	snprintf(p, sizeof(p), "%s/slot_%d.sm3", aud_dir, slot);
+	unlink(p);
+	snprintf(p, sizeof(p), "%s/slot_%d.dur", aud_dir, slot);
+	unlink(p);
+
+	proto_send_progress(seq, 0x04, 0x06, 100, 0x00, NULL, 0);
+	printf("audio: slot %u audio cleared (text kept)\n", slot);
+}
+
+/* 恢复出厂: 清全部槽位音频+SM3 (文字由 led 侧清理) */
+void audio_factory_reset(void)
+{
+	char p[384];
+	int i;
+
+	for (i = 1; i <= SLOT_MAX; i++) {
+		slot_path(p, sizeof(p), i, 0);
+		unlink(p);
+		slot_path(p, sizeof(p), i, 1);
+		unlink(p);
+		snprintf(p, sizeof(p), "%s/slot_%d.sm3", aud_dir, i);
+		unlink(p);
+		snprintf(p, sizeof(p), "%s/slot_%d.dur", aud_dir, i);
+		unlink(p);
+	}
+	printf("audio: recoverfactoryset (slot audio bit)\n");
+}
+
+void audio_handle_cmd(uint64_t seq, uint8_t op,
+		      const uint8_t *params, int param_len)
 {
 	const uint8_t *val;
 	uint16_t vlen;
 
 	if (op == 0x01) {
-		uint8_t tlv[64];
-		struct tlv_writer w;
+		/* 6.2.2 槽位音频查询: 必带 Tag 66 */
+		uint8_t slot;
 
-		tlv_writer_init(&w, tlv, sizeof(tlv));
-		/* 简化: 返回数量 */
-		tlv_add_u8(&w, 0x36, mp3_count());
-		proto_send_ack(seq, 0x02, 0x01, 0x00, tlv, w.len);
-	} else if (op == 0x02) {
-		if (tlv_find(params, param_len, 0x03, &val, &vlen) == 0 && vlen >= 1)
-			audio_set_volume(val[0]);
-		proto_send_ack(seq, 0x02, 0x02, 0x00, NULL, 0);
-	} else if (op == 0x03) {
-		if (tlv_find(params, param_len, 0x36, &val, &vlen) == 0 && vlen >= 1 && val[0] == 0x01) {
-			/* 修订5 6.2: 先 0x82 接收确认, 清空后 0x84 最终结果 */
-			proto_send_ack(seq, 0x02, 0x03, 0x00, NULL, 0);
-			mqtt_flush_tx(online_mqtt());
-			audio_mp3_clear();
-			proto_send_progress(seq, 0x04, 0x06, 100, 0x00, NULL, 0);
-		} else {
-			proto_send_ack(seq, 0x02, 0x03, 0x01, NULL, 0);
+		if (tlv_find(params, (uint16_t)param_len, 0x66,
+			     &val, &vlen) != 0 || vlen != 1 ||
+		    val[0] < 1 || val[0] > SLOT_MAX) {
+			proto_send_ack(seq, 0x02, 0x01, 0x01, NULL, 0);
+			return;
 		}
+		slot = val[0];
+		{
+			uint8_t tlv[48];
+			struct tlv_writer w;
+			int fmt = audio_slot_format(slot);
+
+			tlv_writer_init(&w, tlv, sizeof(tlv));
+			tlv_add_u8(&w, 0x66, slot);
+			tlv_add_u8(&w, 0x67, fmt >= 0 ? 1 : 0);
+			if (fmt >= 0) {
+				/* SM3: 存档优先, 缺失现场计算 */
+				char p[384];
+				uint8_t dig[32];
+				const uint8_t *use = NULL;
+				FILE *f;
+
+				snprintf(p, sizeof(p), "%s/slot_%d.sm3",
+					 aud_dir, slot);
+				f = fopen(p, "rb");
+				if (f) {
+					if (fread(dig, 1, 32, f) == 32)
+						use = dig;
+					fclose(f);
+				}
+				if (!use) {
+					slot_path(p, sizeof(p), slot, fmt);
+					if (sm3_file(p, dig) == 0)
+						use = dig;
+				}
+				if (use)
+					tlv_add(&w, 0x11, use, 32);
+			}
+			proto_send_ack(seq, 0x02, 0x01, 0x00, tlv, w.len);
+		}
+	} else if (op == 0x03) {
+		/* 6.2.3 清除: 36=02 + 66 (旧 36=01 全清停用) */
+		uint8_t slot;
+
+		if (tlv_find(params, (uint16_t)param_len, 0x36,
+			     &val, &vlen) != 0 || vlen != 1 || val[0] != 0x02 ||
+		    tlv_find(params, (uint16_t)param_len, 0x66,
+			     &val, &vlen) != 0 || vlen != 1 ||
+		    val[0] < 1 || val[0] > SLOT_MAX) {
+			proto_send_ack(seq, 0x02, 0x03, 0x01, NULL, 0);
+			return;
+		}
+		slot = val[0];
+		audio_slot_clear(seq, slot);
+	} else if (op == 0x02) {
+		/* V3.1.6 6.2 无设置操作 (音量在 6.1 Tag 0x03) */
+		proto_send_ack(seq, 0x02, 0x02, 0x02, NULL, 0);
 	} else {
 		proto_send_ack(seq, 0x02, op, 0x02, NULL, 0);
 	}
 }
 
-void audio_handle_download(uint64_t seq, const char *url, const uint8_t *sm3)
+void audio_handle_download(uint64_t seq, const char *url,
+			   const uint8_t *sm3, int slot)
 {
-	audio_mp3_download(seq, url, sm3, "");
+	if (slot < 1 || slot > SLOT_MAX) {
+		/* 6.2.1: 0x04 语音下载必带 Tag 66, 缺失/非法 → 84 参数错误 */
+		printf("audio: download missing slot tag\n");
+		proto_send_progress(seq, 0x04, 0x07, 0, 0x01, NULL, 0);
+		return;
+	}
+	audio_slot_download(seq, url, sm3, (uint8_t)slot);
 }
 
 /* === WAV 播放 (参考 audio_test, 直接在主进程播放) === */
@@ -222,6 +411,254 @@ static void audio_sig_handler(int sig)
 }
 
 /* 线程体: 在独立线程中打开 PCM 并播放 */
+/* ===== V3.1.6: minimp3 流式解码 + 任意采样率 → 48k stereo 重采样 ===== */
+#include "minimp3.h"
+
+/* 线性插值重采样器: 输入帧流 → 48k 输出
+ * step = in_rate/48000 (每输出帧消耗的输入帧数) */
+struct rsmp {
+	double step;
+	double t;			/* 下一输出在 prev→cur 区间位置 [0,1) */
+	int32_t prev[2];
+	int primed;
+};
+
+static void rsmp_init(struct rsmp *r, int in_rate)
+{
+	memset(r, 0, sizeof(*r));
+	r->step = in_rate > 0 ? (double)in_rate / 48000.0 : 1.0;
+}
+
+/* 送入一帧 (mono: in[0]; stereo: in[0],in[1]) → 产出 0..cap 输出帧(stereo) */
+static int rsmp_push(struct rsmp *r, int ch, const int16_t *in,
+		     int16_t *out, int cap)
+{
+	int n = 0;
+	int32_t c0 = in[0], c1 = ch > 1 ? in[1] : in[0];
+
+	if (!r->primed) {
+		r->prev[0] = c0;
+		r->prev[1] = c1;
+		r->primed = 1;
+		return 0;			/* 首帧建基准 */
+	}
+	while (r->t < 1.0 && n < cap) {
+		double f = r->t;
+		int32_t s0 = (int32_t)(r->prev[0] + (c0 - r->prev[0]) * f);
+		int32_t s1 = (int32_t)(r->prev[1] + (c1 - r->prev[1]) * f);
+
+		out[n * 2] = (int16_t)s0;
+		out[n * 2 + 1] = (int16_t)s1;
+		n++;
+		r->t += r->step;
+	}
+	r->t -= 1.0;
+	r->prev[0] = c0;
+	r->prev[1] = c1;
+	return n;
+}
+
+/* MP3 流式解码源 */
+#define MP3_INBUF_SZ	(16 * 1024)
+struct mp3_src {
+	mp3dec_t dec;
+	uint8_t in[MP3_INBUF_SZ];
+	size_t in_len;
+	int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+	int rate, ch;
+	int eof;
+};
+
+static void mp3_src_init(struct mp3_src *m, FILE *fp)
+{
+	mp3dec_init(&m->dec);
+	m->in_len = 0;
+	m->rate = 0;
+	m->ch = 1;
+	m->eof = 0;
+	fseek(fp, 0, SEEK_SET);
+}
+
+/* 解码一批帧样本 (原生采样率, 交织): 返回帧数, 0=EOF */
+static int mp3_src_read(struct mp3_src *m, FILE *fp, int16_t *out)
+{
+	while (!m->eof) {
+		mp3dec_frame_info_t info;
+		int got = mp3dec_decode_frame(&m->dec, m->in, m->in_len,
+					      m->pcm, &info);
+
+		if (info.frame_bytes > 0) {
+			memmove(m->in, m->in + info.frame_bytes,
+				m->in_len - info.frame_bytes);
+			m->in_len -= info.frame_bytes;
+		}
+		if (m->in_len < MP3_INBUF_SZ) {
+			size_t add = fread(m->in + m->in_len, 1,
+					   MP3_INBUF_SZ - m->in_len, fp);
+
+			m->in_len += add;
+			if (add == 0 && info.frame_bytes == 0 && got == 0) {
+				m->eof = 1;
+				break;
+			}
+		}
+		if (got > 0) {
+			if (info.hz)
+				m->rate = info.hz;
+			if (info.channels)
+				m->ch = info.channels;
+			memcpy(out, m->pcm, got * m->ch * sizeof(int16_t));
+			return got;
+		}
+	}
+	return 0;
+}
+
+/* 淡出保持环: 末 AUD_FADE_OUT_MS@48k 帧, EOF 排空并线性淡出
+ * (流式解码无法预知总长, 用保持环实现结尾淡出) */
+#define HOLD_FRAMES	(48 * AUD_FADE_OUT_MS)
+static int16_t hold_ring[HOLD_FRAMES * 2];
+static int h_head, h_cnt;
+
+/* 产出输出帧 (48k stereo): 淡入/音量即时应用, 先入保持环,
+ * 环满写出最旧; skip_out>0 时按断点续播丢弃. 返回 -1=写失败 */
+static int emit_out_frame(struct pcm *pcm, int16_t s0, int16_t s1,
+			  double volume, int64_t fpos, int64_t fin_frames,
+			  int64_t *skip_out)
+{
+	double g;
+
+	if (skip_out && *skip_out > 0) {
+		(*skip_out)--;
+		return 0;
+	}
+	g = volume;
+	if (fin_frames > 0 && fpos < fin_frames)
+		g *= (double)fpos / (double)fin_frames;
+	s0 = (int16_t)(s0 * g);
+	s1 = (int16_t)(s1 * g);
+	if (h_cnt == HOLD_FRAMES) {
+		if (pcm_writei(pcm, hold_ring + h_head * 2, 1) < 0)
+			return -1;
+		h_head = (h_head + 1) % HOLD_FRAMES;
+		h_cnt--;
+	}
+	hold_ring[((h_head + h_cnt) % HOLD_FRAMES) * 2] = s0;
+	hold_ring[((h_head + h_cnt) % HOLD_FRAMES) * 2 + 1] = s1;
+	h_cnt++;
+	return 0;
+}
+
+/* EOF 排空保持环: 线性淡出到零 */
+static int drain_hold(struct pcm *pcm)
+{
+	int total = h_cnt, k, rc = 0;
+
+	for (k = 0; k < total; k++) {
+		double g = 1.0 - (double)k / (total > 0 ? total : 1);
+		int16_t w[2];
+
+		w[0] = (int16_t)(hold_ring[h_head * 2] * g);
+		w[1] = (int16_t)(hold_ring[h_head * 2 + 1] * g);
+		if (pcm_writei(pcm, w, 1) < 0) {
+			rc = -1;
+			break;
+		}
+		h_head = (h_head + 1) % HOLD_FRAMES;
+		h_cnt--;
+	}
+	h_cnt = 0;
+	return rc;
+}
+
+/* WAV 单遍时长 (ms): 头解析 O(1); 失败 -1 */
+static long wav_duration_ms(const char *path)
+{
+	FILE *fp = fopen(path, "rb");
+	uint8_t hdr[512];
+	int hdr_len, off, ck_size, data_off = 0;
+	unsigned rate = 0, ch = 0, bits = 0;
+
+	if (!fp)
+		return -1;
+	hdr_len = (int)fread(hdr, 1, sizeof(hdr), fp);
+	fclose(fp);
+	for (off = 12; off + 8 <= hdr_len; off += 8 + ck_size + (ck_size & 1)) {
+		uint8_t *ck = hdr + off;
+
+		ck_size = ck[4] | (ck[5] << 8) | (ck[6] << 16) | (ck[7] << 24);
+		if (memcmp(ck, "fmt ", 4) == 0 && ck_size >= 16) {
+			ch = ck[10] | (ck[11] << 8);
+			rate = ck[12] | (ck[13] << 8) | (ck[14] << 16) |
+			       (ck[15] << 24);
+			bits = ck[22] | (ck[23] << 8);
+		} else if (memcmp(ck, "data", 4) == 0) {
+			data_off = ck_size;	/* data chunk 大小 */
+			break;
+		}
+	}
+	if (!rate || !ch || bits != 16 || !data_off)
+		return -1;
+	return (long)((long long)data_off * 1000 / (rate * ch * 2));
+}
+
+/* MP3 单遍时长 (ms): minimp3 预扫统计样本; 失败 -1 */
+static long mp3_scan_duration_ms(const char *path)
+{
+	static struct mp3_src m;	/* 复用静态缓冲 (播放互斥: 下载期) */
+	FILE *fp = fopen(path, "rb");
+	long long samples = 0;
+	int rate = 0, got;
+	int16_t out[1152 * 2];
+
+	if (!fp)
+		return -1;
+	mp3_src_init(&m, fp);
+	while ((got = mp3_src_read(&m, fp, out)) > 0) {
+		samples += got;
+		if (m.rate)
+			rate = m.rate;
+	}
+	fclose(fp);
+	if (!rate || samples < 480)
+		return -1;
+	return (long)(samples * 1000 / rate);
+}
+
+/* 槽位音频单遍时长 (ms): .dur 缓存优先, 缺失现场算并缓存;
+ * 主要给 voice_seq 反推 LED 滚动速度用 (播放与预扫互斥: 主线程) */
+long audio_slot_duration_ms(int slot)
+{
+	char p[384];
+	int fmt = audio_slot_format(slot);
+	long dur;
+	FILE *f;
+
+	if (fmt < 0)
+		return -1;
+	snprintf(p, sizeof(p), "%s/slot_%d.dur", aud_dir, slot);
+	f = fopen(p, "r");
+	if (f) {
+		if (fscanf(f, "%ld", &dur) == 1 && dur > 0) {
+			fclose(f);
+			return dur;
+		}
+		fclose(f);
+	}
+	slot_path(p, sizeof(p), slot, fmt);
+	dur = fmt == 0 ? wav_duration_ms(p) : mp3_scan_duration_ms(p);
+	if (dur > 0) {
+		/* 缓存写 .dur — 绝不能写回音频源文件 (曾截断 slot WAV) */
+		snprintf(p, sizeof(p), "%s/slot_%d.dur", aud_dir, slot);
+		f = fopen(p, "w");
+		if (f) {
+			fprintf(f, "%ld\n", dur);
+			fclose(f);
+		}
+	}
+	return dur;
+}
+
 static void *play_thread_fn(void *arg)
 {
 	char **params = (char **)arg;
@@ -230,28 +667,31 @@ static void *play_thread_fn(void *arg)
 	FILE *fp;
 	uint8_t hdr[512];
 	int hdr_len, data_off = 0;
+	int file_fmt = 0;		/* 1=WAV 2=MP3 */
 	unsigned rate = 48000, ch = 1, bits = 16;
 	struct pcm_config cfg;
 	struct pcm *pcm;
-	int16_t buf[4096];
 	double volume;
 	int i;
 
 	int repeat;
 	int play_round;
+	uint32_t skip_s;
 
 	snprintf(path, sizeof(path), "%s", params[0]);
 	vol = (uint8_t)atoi(params[1]);
 	repeat = atoi(params[2]);
+	skip_s = (uint32_t)atoi(params[3]);
 	if (repeat < 1)
 		repeat = 1;
 	volume = vol >= 10 ? 1.0 : vol / 10.0;
 	free(params[0]);
 	free(params[1]);
 	free(params[2]);
+	free(params[3]);
 	free(params);
 
-	/* 解析 WAV */
+	/* ==== V3.1.6 格式识别: WAV / MP3 (minimp3 解码) ==== */
 	fp = fopen(path, "rb");
 	if (!fp) {
 		printf("audio: open %s failed\n", path);
@@ -259,32 +699,64 @@ static void *play_thread_fn(void *arg)
 		play_running = 0;
 		return NULL;
 	}
-	hdr_len = fread(hdr, 1, sizeof(hdr), fp);
 	{
-		int off = 12;
-		while (off + 8 <= hdr_len) {
-			uint8_t *ck = hdr + off;
-			int ck_size = ck[4] | (ck[5]<<8) | (ck[6]<<16) | (ck[7]<<24);
-			if (memcmp(ck, "fmt ", 4) == 0 && ck_size >= 16) {
-				ch = ck[10] | (ck[11]<<8);
-				rate = ck[12] | (ck[13]<<8) | (ck[14]<<16) | (ck[15]<<24);
-				bits = ck[22] | (ck[23]<<8);
-			} else if (memcmp(ck, "data", 4) == 0) {
-				data_off = off + 8;
-				break;
-			}
-			off += 8 + ck_size + (ck_size & 1);
+		uint8_t magic[12];
+		size_t mn = fread(magic, 1, 12, fp);
+
+		if (mn == 12 && memcmp(magic, "RIFF", 4) == 0 &&
+		    memcmp(magic + 8, "WAVE", 4) == 0)
+			file_fmt = 1;			/* WAV */
+		else if ((mn >= 3 && memcmp(magic, "ID3", 3) == 0) ||
+			 (mn >= 2 && magic[0] == 0xFF &&
+			  (magic[1] & 0xE0) == 0xE0))
+			file_fmt = 2;			/* MP3 */
+		else {
+			printf("audio: unknown format %s\n", path);
+			fclose(fp);
+			play_result = -2;
+			play_running = 0;
+			return NULL;
 		}
 	}
-	if (data_off == 0 || bits != 16) {
-		printf("audio: WAV bad (bits=%u)\n", bits);
-		fclose(fp);
-		play_result = -2;
-		play_running = 0;
-		return NULL;
+	rewind(fp);
+
+	if (file_fmt == 1) {
+		/* 解析 WAV 头 */
+		hdr_len = fread(hdr, 1, sizeof(hdr), fp);
+		{
+			int off = 12;
+
+			while (off + 8 <= hdr_len) {
+				uint8_t *ck = hdr + off;
+				int ck_size = ck[4] | (ck[5] << 8) |
+					      (ck[6] << 16) | (ck[7] << 24);
+
+				if (memcmp(ck, "fmt ", 4) == 0 && ck_size >= 16) {
+					ch = ck[10] | (ck[11] << 8);
+					rate = ck[12] | (ck[13] << 8) |
+					       (ck[14] << 16) | (ck[15] << 24);
+					bits = ck[22] | (ck[23] << 8);
+				} else if (memcmp(ck, "data", 4) == 0) {
+					data_off = off + 8;
+					break;
+				}
+				off += 8 + ck_size + (ck_size & 1);
+			}
+		}
+		if (data_off == 0 || bits != 16 || ch < 1 || ch > 2) {
+			printf("audio: WAV bad (bits=%u ch=%u)\n", bits, ch);
+			fclose(fp);
+			play_result = -2;
+			play_running = 0;
+			return NULL;
+		}
+	} else {
+		/* MP3: 采样率/声道首帧解码后确定, 重采样自动适配 */
+		ch = 1;
+		rate = 48000;
 	}
-	fseek(fp, data_off, SEEK_SET);
-	printf("audio: play %s (ch=%u rate=%u vol=%u)\n", path, ch, rate, vol);
+	printf("audio: play %s (%s ch=%u rate=%u vol=%u)\n", path,
+	       file_fmt == 1 ? "wav" : "mp3", ch, rate, vol);
 
 	/* 用持久 PCM handle (启动时打开, 避免运行时 open 失败) */
 	if (persistent_pcm && pcm_is_ready(persistent_pcm)) {
@@ -292,8 +764,8 @@ static void *play_thread_fn(void *arg)
 	} else {
 		/* 回退: 尝试打开 */
 		memset(&cfg, 0, sizeof(cfg));
-		cfg.channels = ch;
-		cfg.rate = rate;
+		cfg.channels = 2;
+		cfg.rate = 48000;
 		cfg.format = PCM_FORMAT_S16_LE;
 		cfg.period_size = AUD_PERIOD_SZ;
 		cfg.period_count = AUD_PERIOD_CNT;
@@ -302,7 +774,8 @@ static void *play_thread_fn(void *arg)
 
 		pcm = pcm_open(0, 0, PCM_OUT, &cfg);
 		if (!pcm_is_ready(pcm)) {
-			printf("audio: pcm_open failed: %s\n", pcm_get_error(pcm));
+			printf("audio: pcm_open failed: %s\n",
+			       pcm_get_error(pcm));
 			pcm_close(pcm);
 			fclose(fp);
 			play_result = -3;
@@ -311,33 +784,38 @@ static void *play_thread_fn(void *arg)
 		}
 	}
 
-	/* 播放 repeat 遍 (音频×文字同步: 音效播 2 遍 ≈ 文字走完屏幕)
-	 * Pop 抑制(测试配方): 每遍 200ms 前导静默 + 80ms 淡入 + 50ms 淡出 */
+	/* ==== 统一播放: WAV/MP3 → 重采样 48k stereo → persistent PCM
+	 * Pop 抑制: 每遍 200ms 前导静默 + 80ms 淡入 + 50ms 淡出(保持环)
+	 * 断点续播 skip_s: 按输出帧丢弃 (两种格式统一) */
 	{
-		int64_t data_frames = 0;
-		int64_t file_size;
-
-		fseek(fp, 0, SEEK_END);
-		file_size = ftell(fp);
-		if (file_size > data_off)
-			data_frames = (file_size - data_off) / (2 * ch);
+		static struct mp3_src msrc;		/* 单播放线程 */
+		int16_t src[1152 * 2];		/* 原生帧 (≤1152帧×2ch) */
+		int64_t skip_out = (int64_t)skip_s * 48000;
 
 		for (play_round = 0; play_round < repeat; play_round++) {
-			int64_t fpos = 0;		/* 本遍已播帧位置 */
+			struct rsmp rs;
+			int src_rate = rate;
+			int64_t fpos = 0;
 			int64_t fin_frames =
-				(int64_t)rate * AUD_FADE_IN_MS / 1000;
-			int64_t fout_frames =
-				(int64_t)rate * AUD_FADE_OUT_MS / 1000;
+				(int64_t)48000 * AUD_FADE_IN_MS / 1000;
 			uint64_t last_write_ms = sys_ms();
 
+			h_head = h_cnt = 0;
+			memset(&rs, 0, sizeof(rs));
+			rs.step = 1.0;
 			if (play_round > 0)
 				usleep(200000);		/* 遍间 200ms */
-			fseek(fp, data_off, SEEK_SET);
+			if (file_fmt == 1) {
+				fseek(fp, data_off, SEEK_SET);
+			} else {
+				mp3_src_init(&msrc, fp);
+				src_rate = 0;		/* 首帧后确定 */
+			}
 
-			/* 前导静默: codec 唤醒稳定窗 (200ms) */
+			/* 前导静默: codec 唤醒稳定窗 (200ms, 48k 帧) */
 			{
-				int16_t zeros[512];	/* 256 stereo 帧 */
-				int frames = (int)(rate * AUD_LEAD_MS / 1000);
+				int16_t zeros[512];
+				int frames = 48000 * AUD_LEAD_MS / 1000;
 
 				memset(zeros, 0, sizeof(zeros));
 				while (frames > 0) {
@@ -350,78 +828,50 @@ static void *play_thread_fn(void *arg)
 			}
 
 			for (;;) {
-				double g0 = 1.0, g1 = 1.0;
-				size_t want = ch == 1 ? 4096 : sizeof(buf);
-				size_t got;
-				int frames;
+				int n, sch;
+				int16_t *sp;
 
 				if (play_stop_flag) {
 					printf("audio: stop requested\n");
 					goto play_done;
 				}
-				got = fread(buf, 1, want, fp);
-				if (got == 0)
-					break;
-				if (volume < 1.0) {
-					int n = got / 2;
-					for (i = 0; i < n; i++)
-						buf[i] = (int16_t)(buf[i] * volume);
-				}
-
-				frames = (int)(got / (2 * ch));
-				if (data_frames > 0) {
-					/* 淡入包络: [0, fin) */
-					if (fpos < fin_frames)
-						g0 = (double)fpos / fin_frames;
-					if (fpos + frames < fin_frames)
-						g1 = (double)(fpos + frames) / fin_frames;
-					else if (fpos < fin_frames)
-						g1 = 1.0;
-					/* 淡出包络: [total-fout, total) */
-					if (fpos + frames > data_frames - fout_frames) {
-						double d0 = (double)(data_frames - fpos) / fout_frames;
-						double d1 = (double)(data_frames - fpos - frames) / fout_frames;
-
-						if (d0 > 1.0) d0 = 1.0;
-						if (d1 < 0.0) d1 = 0.0;
-						g0 *= d0;
-						g1 *= d1;
-					}
-				}
-
-				if (ch == 1) {
-					int16_t sbuf[4096];
-					int mono_n = got / 2;
-					int fi;
-
-					if (mono_n > 2048)
-						mono_n = 2048;
-					for (fi = 0; fi < mono_n; fi++) {
-						double t = frames > 0 ?
-							(double)fi / frames : 1.0;
-						double g = g0 + (g1 - g0) * t;
-
-						sbuf[fi * 2] = (int16_t)(buf[fi] * g);
-						sbuf[fi * 2 + 1] = sbuf[fi * 2];
-					}
-					if (pcm_writei(pcm, sbuf, mono_n) < 0)
-						goto play_done;
+				if (file_fmt == 1) {
+					n = (int)(fread(src, 1, 1152 * ch * 2,
+							fp) / (ch * 2));
+					sch = ch;
+					sp = src;
 				} else {
-					int fi;
-					int sframes = frames;
-
-					for (fi = 0; fi < sframes; fi++) {
-						double t = frames > 0 ?
-							(double)fi / frames : 1.0;
-						double g = g0 + (g1 - g0) * t;
-
-						buf[fi * 2] = (int16_t)(buf[fi * 2] * g);
-						buf[fi * 2 + 1] = (int16_t)(buf[fi * 2 + 1] * g);
+					n = mp3_src_read(&msrc, fp, src);
+					sch = msrc.ch;
+					sp = src;
+					if (src_rate == 0 && n > 0) {
+						src_rate = msrc.rate;
+						rsmp_init(&rs, src_rate);
+						printf("audio: mp3 %dHz %dch\n",
+						       src_rate, sch);
 					}
-					if (pcm_writei(pcm, buf, sframes) < 0)
-						goto play_done;
 				}
-				fpos += frames;
+				if (n <= 0)
+					break;		/* EOF → 淡出排空 */
+
+				for (i = 0; i < n; i++) {
+					int16_t out[16 * 2];
+					int on = rsmp_push(&rs, sch,
+							   sp + i * sch,
+							   out, 16);
+					int k;
+
+					for (k = 0; k < on; k++) {
+						if (emit_out_frame(pcm,
+							       out[k * 2],
+							       out[k * 2 + 1],
+							       volume, fpos,
+							       fin_frames,
+							       &skip_out) != 0)
+							goto play_done;
+						fpos++;
+					}
+				}
 
 				/* 超时保护: 每次写入不超过 5 秒间隔 */
 				if (sys_ms() - last_write_ms > 5000) {
@@ -430,6 +880,10 @@ static void *play_thread_fn(void *arg)
 				}
 				last_write_ms = sys_ms();
 			}
+
+			/* EOF: 排空保持环并线性淡出 */
+			if (drain_hold(pcm) != 0)
+				goto play_done;
 		}
 	}
 play_done:
@@ -452,6 +906,13 @@ play_done:
 /* 启动播放线程 (非阻塞). 返回 0=线程已启动 */
 int audio_play_file(const char *path, uint8_t volume, int repeat)
 {
+	return audio_play_file_seek(path, volume, repeat, 0);
+}
+
+/* 带 WAV 数据偏移的播放 (6.9 断点续播: skip_s 秒处开始) */
+int audio_play_file_seek(const char *path, uint8_t volume, int repeat,
+			 uint32_t skip_s)
+{
 	char **params;
 	char vol_str[8];
 
@@ -460,12 +921,14 @@ int audio_play_file(const char *path, uint8_t volume, int repeat)
 	if (repeat < 1)
 		repeat = 1;
 
-	params = malloc(3 * sizeof(char *));
+	params = malloc(4 * sizeof(char *));
 	params[0] = strdup(path);
 	snprintf(vol_str, sizeof(vol_str), "%u", volume);
 	params[1] = strdup(vol_str);
 	snprintf(vol_str, sizeof(vol_str), "%d", repeat);
 	params[2] = strdup(vol_str);
+	snprintf(vol_str, sizeof(vol_str), "%u", skip_s);
+	params[3] = strdup(vol_str);
 
 	play_result = -1;
 	play_stop_flag = 0;
@@ -476,6 +939,7 @@ int audio_play_file(const char *path, uint8_t volume, int repeat)
 		free(params[0]);
 		free(params[1]);
 		free(params[2]);
+		free(params[3]);
 		free(params);
 		play_running = 0;
 		return -1;
@@ -516,58 +980,6 @@ int audio_play_direct(const char *path, uint8_t vol)
 	return audio_play_file(path, vol, 1);
 }
 
-/* === 文字库 (与语音文件 1:1) === */
-
-static const char *def_texts[] = {
-	"\xe6\xa3\xae\xe6\x9e\x97\xe9\x98\xb2\xe7\x81\xab\xef\xbc\x8c\xe4\xba\xba\xe4\xba\xba\xe6\x9c\x89\xe8\xb4\xa3",
-	"\xe9\x98\xb2\xe7\x81\xab\xe5\xae\x89\xe5\x85\xa8\xef\xbc\x8c\xe4\xba\xba\xe4\xba\xba\xe9\x81\xb5\xe5\xae\x88",
-	"\xe7\xa6\x81\xe6\xad\xa2\xe6\x90\xba\xe5\xb8\xa6\xe6\x98\x93\xe7\x87\x83\xe6\x98\x93\xe7\x88\x86\xe7\x89\xa9\xe5\x93\x81\xe8\xbf\x9b\xe5\x85\xa5\xe6\xa3\xae\xe6\x9e\x97",
-};
-
-#define VOICE_MAX 3
-
-int voice_text_get(int slot, char *buf, int cap)
-{
-	char path[160];
-	FILE *fp;
-
-	if (slot < 1 || slot > VOICE_MAX || !buf || cap < 2)
-		return -1;
-	snprintf(path, sizeof(path), "%s/text_%d.txt", mp3_dir, slot);
-	fp = fopen(path, "r");
-	if (fp) {
-		if (fgets(buf, cap, fp)) {
-			int n = strcspn(buf, "\r\n");
-			buf[n] = '\0';
-			fclose(fp);
-			if (buf[0])
-				return 0;
-		} else {
-			fclose(fp);
-		}
-	}
-	snprintf(buf, cap, "%s", def_texts[slot - 1]);
-	return 0;
-}
-
-static void voice_texts_init(void)
-{
-	int i;
-
-	for (i = 1; i <= VOICE_MAX; i++) {
-		char path[160];
-		FILE *fp;
-
-		snprintf(path, sizeof(path), "%s/text_%d.txt", mp3_dir, i);
-		if (access(path, F_OK) == 0)
-			continue;
-		fp = fopen(path, "w");
-		if (fp) {
-			fprintf(fp, "%s\n", def_texts[i - 1]);
-			fclose(fp);
-		}
-	}
-}
 
 static int audio_sysinit(void)
 {
@@ -581,8 +993,10 @@ static int audio_sysinit(void)
 	sa.sa_flags = 0;		/* 无 SA_RESTART: 中断阻塞 syscall */
 	sigaction(SIGUSR1, &sa, NULL);
 
-	snprintf(mp3_dir, sizeof(mp3_dir), "%s", conf_get("voice_dir", "/voice"));
-	voice_texts_init();
+	snprintf(aud_dir, sizeof(aud_dir), "%s/audio",
+		 conf_get("voice_dir", "/voice-led"));
+	mkdir(aud_dir, 0755);
+	printf("audio: slots=%d dir=%s\n", SLOT_MAX, aud_dir);
 
 	/* 启动时打开 PCM 并保持 (运行时 open 会因 TLS/MQTT 状态而失败) */
 	memset(&cfg, 0, sizeof(cfg));
@@ -608,3 +1022,59 @@ static int audio_sysinit(void)
 	return 0;
 }
 initcall_app(audio_sysinit);
+
+/* ===== 6.9 对讲拉流播放: mono 48k → stereo 写入 persistent PCM =====
+ * 调用方: intercom 网络线程 (对讲期间 WAV 播放器已暂停, 独占写入) */
+int audio_intercom_write(const int16_t *mono, int frames)
+{
+	static const int CHUNK = AUD_PERIOD_SZ;	/* 1024 帧 ≈ 21ms */
+	int16_t sbuf[AUD_PERIOD_SZ * 2];
+	uint8_t vol;
+	double volume;
+	int done = 0;
+
+	if (!persistent_pcm || !pcm_is_ready(persistent_pcm))
+		return -1;
+	if (frames <= 0)
+		return 0;
+
+	{
+		uint8_t mode, voice, led;
+
+		trigger_get_state(&mode, &voice, &led, &vol);
+	}
+	volume = vol >= 10 ? 1.0 : vol / 10.0;
+
+	while (done < frames) {
+		int n = frames - done;
+		int i, w;
+
+		if (n > CHUNK)
+			n = CHUNK;
+		for (i = 0; i < n; i++) {
+			int32_t s = (int32_t)(mono[done + i] * volume);
+
+			if (s > 32767)
+				s = 32767;
+			else if (s < -32768)
+				s = -32768;
+			sbuf[i * 2] = (int16_t)s;
+			sbuf[i * 2 + 1] = (int16_t)s;
+		}
+		w = pcm_writei(persistent_pcm, sbuf, n);
+		if (w < 0) {
+			printf("audio: intercom writei fail: %s\n",
+			       pcm_get_error(persistent_pcm));
+			return -1;
+		}
+		done += n;
+	}
+	return done;
+}
+
+/* 对讲结束: 停 DMA 清残留 (下次 WAV 播放重新启动) */
+void audio_intercom_done(void)
+{
+	if (persistent_pcm && pcm_is_ready(persistent_pcm))
+		pcm_stop(persistent_pcm);
+}

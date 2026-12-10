@@ -15,6 +15,8 @@
  */
 #include <app/online.h>
 #include <app/proto.h>
+#include <subsystems/intercom.h>
+#include <subsystems/wg.h>
 #include <net/mqtt.h>
 #include <net/https.h>
 #include <pal/config.h>
@@ -32,6 +34,12 @@
 /* === 状态 === */
 
 static enum online_state st = ONLINE_INIT;
+
+/* 4.1.1 接入候选: [0]=主用IP [1]=备用IP [2]=域名; MQTT_WAIT 超时切换 */
+static char cand[3][48];
+static int cand_idx;
+static int cand_fail_streak;
+static uint64_t cand_wait_start_ms;
 static char g_cid[32];			/* 平台分配的业务标识 */
 static uint64_t backoff_until_ms;
 static uint64_t auth_sent_ms;		/* 0x81 发出时刻 (重发计时) */
@@ -198,6 +206,8 @@ static void on_mqtt_connected(void *ctx)
 static void on_mqtt_disconnected(void *ctx)
 {
 	(void)ctx;
+	/* 6.9.1: MQTT 掉线时中断对讲并自动恢复播报 */
+	intercom_on_mqtt_offline();
 	if (st == ONLINE_ONLINE) {
 		printf("online: disconnectline, renewupline\n");
 		st = ONLINE_MQTT_WAIT;
@@ -222,6 +232,9 @@ void online_registered(const char *cid)
 	fail_count = 0;
 
 	printf("online: registerOK CID=%s\n", g_cid);
+
+	/* V3.1.6 6.15: 注册成功后主动上报 WireGuard 公钥 (83/08) */
+	wg_on_registered();
 
 	/* 4.4: 订阅业务 Topic */
 	{
@@ -325,6 +338,15 @@ void online_pump(void)
 		json_get_str(json, "domain", tls_domain, sizeof(tls_domain));
 		json_get_str(json, "username", user, sizeof(user));
 		json_get_str(json, "password", pass, sizeof(pass));
+		/* 4.1.1 接入候选: 主用 IP → 备用 IP → 域名 */
+		json_get_str(json, "hostBackup", cand[1], sizeof(cand[1]));
+		snprintf(cand[0], sizeof(cand[0]), "%s", host);
+		snprintf(cand[1] + strnlen(cand[1], sizeof(cand[1])),
+			 0, "%s", "");	/* nop: cand[1] 已填 */
+		snprintf(cand[2], sizeof(cand[2]), "%s",
+			 tls_domain[0] ? tls_domain : "");
+		cand_idx = 0;
+		cand_fail_streak = 0;
 
 		if (!host[0]) {
 			printf("online: accessmissing hostPrimary\n");
@@ -377,6 +399,37 @@ mqtt_config:
 		if (now - last_progress_ms > 10000) {
 			last_progress_ms = now;
 			printf("online: waiting for MQTT connection...\n");
+		}
+		/* 4.1.1: 单候选 60s 未连上 → 切下一候选 (重配置 M);
+		 * 三候选全败 → retry (重新 4.1 取接入信息) */
+		if (!cand_wait_start_ms)
+			cand_wait_start_ms = now;
+		if (now - cand_wait_start_ms > 60000) {
+			cand_wait_start_ms = now;
+			cand_fail_streak++;
+			{
+				int next = -1;
+				int i;
+
+				for (i = 0; i < 3; i++) {
+					int try_i = (cand_idx + 1 + i) % 3;
+
+					if (cand[try_i][0]) {
+						next = try_i;
+						break;
+					}
+				}
+				if (next >= 0 && cand_fail_streak < 3) {
+					cand_idx = next;
+					strncpy(M.host, cand[cand_idx],
+						sizeof(M.host) - 1);
+					printf("online: switch candidate %d: %s\n",
+					       cand_idx, cand[cand_idx]);
+				} else {
+					printf("online: all candidates failed, re-fetch\n");
+					goto retry;
+				}
+			}
 		}
 		break;
 

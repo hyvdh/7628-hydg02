@@ -7,6 +7,9 @@
 #define ST_TYPE_POWER    0x05
 #define ST_TYPE_BROADCAST 0x06		/* 播报开始记录 (修订5 6.1.2) */
 int status_report(uint8_t type, const uint8_t *tlv, int tlv_len);
+/* QoS 变体: 3.3.1 重要上报用 QoS1; seq_out 回填 (确认跟踪) */
+int status_report_ex(uint8_t type, const uint8_t *tlv, int tlv_len,
+		     int qos, uint64_t *seq_out);
 void status_pump(void);
 void status_report_device(void);
 void status_report_location(void);

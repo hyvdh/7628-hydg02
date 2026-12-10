@@ -4,6 +4,7 @@
 #include <subsystems/solar.h>
 #include <subsystems/net_info.h>
 #include <subsystems/n32_led.h>
+#include <subsystems/clk_sync.h>
 #include <common/tlv.h>
 #include <app/proto.h>
 #include <app/online.h>
@@ -12,18 +13,25 @@
 #include <pal/sysio.h>
 #include <sal/initcall.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <arpa/inet.h>
 
 static uint64_t next_device_ms, next_loc_ms, next_net_ms, next_power_ms;
 
-int status_report(uint8_t type, const uint8_t *tlv, int tlv_len)
+/* QoS 变体: 通知类=QoS0, 重要上报 (电源告警等 3.3.1)=QoS1;
+ * seq_out 回填本次序列号 (确认跟踪用), 可 NULL */
+int status_report_ex(uint8_t type, const uint8_t *tlv, int tlv_len,
+		     int qos, uint64_t *seq_out)
 {
     uint8_t msg[512];
     char topic[64];
     int off = 0;
-    uint64_t seq = (uint64_t)sys_ms();
+    uint64_t seq = proto_next_upseq();
+
+    if (seq_out)
+        *seq_out = seq;
 
     msg[off++] = 0x83;
     msg[off++] = (uint8_t)(seq >> 56);
@@ -46,7 +54,13 @@ int status_report(uint8_t type, const uint8_t *tlv, int tlv_len)
     }
 
     snprintf(topic, sizeof(topic), "raw/v1/resp/msg/%s", online_get_cid());
-    return mqtt_publish(online_mqtt(), topic, msg, off, 0, 0);
+    return mqtt_publish(online_mqtt(), topic, msg, off, qos, 0);
+}
+
+/* 兼容旧入口: 周期/统计类 QoS0 */
+int status_report(uint8_t type, const uint8_t *tlv, int tlv_len)
+{
+    return status_report_ex(type, tlv, tlv_len, 0, NULL);
 }
 
 void status_report_device(void)
@@ -129,8 +143,9 @@ void status_report_location(void)
         uint8_t vb[8];
         int i;
 
+        /* 无定位时间时回退墙钟; 时钟未同步发 0 (而非 1970) */
         if (fix_ms == 0)
-            fix_ms = (uint64_t)time(NULL) * 1000;
+            fix_ms = clk_wall_ms();
         for (i = 0; i < 8; i++)
             vb[i] = (uint8_t)(fix_ms >> (56 - i * 8));
         tlv_add(&w, 0x16, vb, 8);
@@ -212,6 +227,11 @@ void status_report_power(void)
     printf("status: source report\n");
 }
 
+/* VPN (WireGuard) 状态上报: Tag 0x50
+ * 0x00 = VPN 关闭/未配置
+ * 0x01 = VPN 接口 UP (但未连接)
+ * 0x02 = VPN 已连接 (有 peer handshake)
+ */
 void status_pump(void)
 {
     uint64_t now = (uint64_t)sys_ms();

@@ -28,4 +28,8 @@ void gps_get_position(float *lat, float *lon,
 /* 取定位时刻的 UTC 时间 (校时用; 无有效定位返回 -1) */
 int gps_get_time(struct tm *tm);
 
+/* 最近一条 RMC 的定位状态: 1=A(有定位, 时间完全可信)
+ * 0=V(无定位, 模块 RTC 陈旧风险) -1=未收到 RCM */
+int gps_get_fix_status(void);
+
 #endif /* SUBSYS_GPS_H */

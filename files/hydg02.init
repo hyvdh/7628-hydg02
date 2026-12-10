@@ -4,16 +4,32 @@ START=95
 STOP=10
 USE_PROCD=1
 
-# 板级准备: 挂载语音分区 + 生成 fw_env.config(AB 槽位切换依赖)
+# 板级准备: 挂载语音槽位分区 + 生成 fw_env.config(AB 槽位切换依赖)
 prepare_board() {
-	# 语音分区: AB 变体有独立 4MB JFFS2 分区挂到 /voice;
-	# 单分区调试变体无此分区, /voice 落在 rootfs_data 可写层
-	mkdir -p /voice 2>/dev/null
-	if ! grep -q " /voice jffs2 " /proc/mounts; then
+	# 语音槽位分区 (V3.1.6 6.2/6.3): 4MB JFFS2, 内部 audio/(3MB软限额)
+	# + text/(1MB软限额), 槽位1..6: slot_N.wav/slot_N.sm3/slot_N.txt
+	# 单分区调试变体无此分区, /voice-led 落在 rootfs_data 可写层
+	mkdir -p /voice-led/audio /voice-led/text 2>/dev/null
+	if ! grep -q " /voice-led jffs2 " /proc/mounts; then
 		local n
-		n=$(grep "\"voice\"" /proc/mtd 2>/dev/null | cut -d: -f1)
-		# /proc/mtd 给出的是 mtd10 (字符设备), mount 需要 mtdblock10 (块设备)
-		[ -n "$n" ] && mount -t jffs2 "/dev/mtdblock${n#mtd}" /voice 2>/dev/null
+		n=$(grep "\"voice-led\"" /proc/mtd 2>/dev/null | cut -d: -f1)
+		if [ -n "$n" ]; then
+			# 一次性清理: 旧 /voice 内容 (mp3_*/text_*/voice_*) 遗留则整分区擦除重建
+			local mnt="/dev/mtdblock${n#mtd}"
+			local need_clean=0
+			mount -t jffs2 "$mnt" /voice-led 2>/dev/null
+			if [ -d /voice-led ]; then
+				ls /voice-led/mp3_*.mp3 /voice-led/text_*.txt /voice-led/voice_*.wav >/dev/null 2>&1 && need_clean=1
+			fi
+			if [ "$need_clean" = "1" ]; then
+				echo "voice-led: legacy content found, erase & reformat"
+				umount /voice-led 2>/dev/null
+				mtd erase "voice-led" >/dev/null 2>&1 || \
+					flash_erase "/dev/$n" 0 0 >/dev/null 2>&1
+				mount -t jffs2 "$mnt" /voice-led 2>/dev/null
+			fi
+		fi
+		mkdir -p /voice-led/audio /voice-led/text 2>/dev/null
 	fi
 
 	# 平台配置分区: JFFS2 挂 /etc/platform-conf (跨槽共享, OTA 后保留)
@@ -22,11 +38,6 @@ prepare_board() {
 		local n
 		n=$(grep "\"platform-conf\"" /proc/mtd 2>/dev/null | cut -d: -f1)
 		[ -n "$n" ] && mount -t jffs2 "/dev/mtdblock${n#mtd}" /etc/platform-conf 2>/dev/null
-	fi
-	# 迁移: 旧 /voice/trig.state → platform-conf (一次性)
-	if [ -f /voice/trig.state ] && [ ! -f /etc/platform-conf/trig.state ]; then
-		cp /voice/trig.state /etc/platform-conf/trig.state
-		rm -f /voice/trig.state
 	fi
 
 	# fw_env.config: uboot-envtools 装机后首次生成, mtd 号以 /proc/mtd 实测为准

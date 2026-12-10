@@ -66,6 +66,13 @@ int proto_send_time_req(void);
 int proto_send_ack(uint64_t seq, uint8_t func, uint8_t op,
 		   uint8_t rc, const uint8_t *tlv, int tlv_len);
 
+/* 上行序列号 (Unix ms 严格递增, 2.2/3.3) */
+uint64_t proto_next_upseq(void);
+
+/* 6.9 发 0x87 对讲状态 (QoS1): seq=对应 0x06 原序列号 */
+int proto_send_0x87(uint64_t seq, uint32_t session_id, uint8_t state,
+		    uint8_t rc, const uint8_t *tlv, int tlv_len);
+
 /* 注册成功 (proto 解析 0x01 后通知 online) */
 void online_registered(const char *cid);
 

@@ -1,0 +1,103 @@
+#!/bin/sh
+
+# WireGuard VPN 管理脚本
+# 用法: wireguard {start|stop|restart|status}
+# 配置: /etc/wireguard/wg0.conf
+# MQTT 下发密钥 → 写 conf → 本脚本 restart
+
+WG_CONF=/etc/wireguard/wg0.conf
+WG_IF=wg0
+WG_PORT=51820
+
+wg_get_field() {
+    local section="$1" field="$2" val="" in_sec=0 line key value
+    [ -f "$WG_CONF" ] || return 1
+    while IFS= read -r line; do
+        line=$(echo "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        case "$line" in
+        "[$section]") in_sec=1; continue ;;
+        \[*) in_sec=0; continue ;;
+        esac
+        [ $in_sec -eq 1 ] || continue
+        key="${line%%=*}"
+        [ "$key" = "$line" ] && continue
+        value="${line#*=}"
+        key=$(echo "$key" | sed 's/[[:space:]]//g')
+        value=$(echo "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [ "$key" = "$field" ]; then
+            echo "$value"
+            return 0
+        fi
+    done < "$WG_CONF"
+    return 1
+}
+
+do_start() {
+    local privkey pubkey endpoint allowed_ips addr ip keepalive
+
+    [ -f "$WG_CONF" ] || { echo "WG: no config ($WG_CONF)"; return 1; }
+    ip link show "$WG_IF" &>/dev/null && { echo "WG: already running"; return 0; }
+
+    privkey=$(wg_get_field Interface PrivateKey)
+    addr=$(wg_get_field Interface Address)
+    pubkey=$(wg_get_field Peer PublicKey)
+    endpoint=$(wg_get_field Peer Endpoint)
+    allowed_ips=$(wg_get_field Peer AllowedIPs)
+    keepalive=$(wg_get_field Peer PersistentKeepalive)
+    [ -z "$keepalive" ] && keepalive=25
+
+    [ -z "$privkey" ] || [ -z "$addr" ] || [ -z "$pubkey" ] || [ -z "$endpoint" ] && {
+        echo "WG: incomplete config"; return 1
+    }
+    ip="${addr%%/*}"
+
+    echo "$privkey" > /tmp/.wg_priv
+    chmod 600 /tmp/.wg_priv
+
+    ip link add "$WG_IF" type wireguard
+    wg set "$WG_IF" private-key /tmp/.wg_priv
+    rm -f /tmp/.wg_priv
+    ip addr add "$addr" dev "$WG_IF"
+    ip link set "$WG_IF" up mtu 1420
+    wg set "$WG_IF" peer "$pubkey" endpoint "$endpoint" \
+        allowed-ips "$allowed_ips" persistent-keepalive "$keepalive" 2>/dev/null
+
+    local cidr
+    for cidr in $(echo "$allowed_ips" | tr ',' ' '); do
+        ip route add "$cidr" dev "$WG_IF" 2>/dev/null
+    done
+
+    sysctl -w net.ipv4.ip_forward=1 > /dev/null
+    iptables -C FORWARD -i "$WG_IF" -j ACCEPT 2>/dev/null || \
+        iptables -A FORWARD -i "$WG_IF" -j ACCEPT
+    iptables -C FORWARD -o "$WG_IF" -j ACCEPT 2>/dev/null || \
+        iptables -A FORWARD -o "$WG_IF" -j ACCEPT
+
+    echo "WG: started ($WG_IF IP=$ip)"
+}
+
+do_stop() {
+    ip link show "$WG_IF" &>/dev/null || { echo "WG: not running"; return 0; }
+    iptables -D FORWARD -i "$WG_IF" -j ACCEPT 2>/dev/null
+    iptables -D FORWARD -o "$WG_IF" -j ACCEPT 2>/dev/null
+    ip link del "$WG_IF"
+    echo "WG: stopped"
+}
+
+do_status() {
+    if ip link show "$WG_IF" &>/dev/null; then
+        echo "WG: UP"
+        wg show "$WG_IF"
+    else
+        echo "WG: DOWN"
+        [ -f "$WG_CONF" ] && echo "Config: exists" || echo "Config: missing"
+    fi
+}
+
+case "$1" in
+start)   do_start ;;
+stop)    do_stop ;;
+restart) do_stop; sleep 1; do_start ;;
+status)  do_status ;;
+*)       echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

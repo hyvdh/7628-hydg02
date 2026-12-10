@@ -1,0 +1,26 @@
+# WireGuard VPN 配置 (板子侧)
+# 私钥和云端信息由 MQTT 协议下发后自动更新
+# 手动测试时可修改 Endpoint 为实际云服务器 IP
+
+[Interface]
+# 板子私钥 (wg genkey 生成, 44 字符 base64)
+# 由云端 MQTT 下发, 此处为测试占位
+PrivateKey = PLACEHOLDER_PRIVATE_KEY
+
+# 板子 VPN 地址 (云端分配, 量产时每板唯一)
+Address = 10.0.0.2/24
+
+[Peer]
+# 云服务器公钥 (wg pubkey 生成, 44 字符 base64)
+# 由云端 MQTT 下发
+PublicKey = PLACEHOLDER_CLOUD_PUBLIC_KEY
+
+# 云服务器公网 IP:端口 (由云端 MQTT 下发)
+# PLACEHOLDER 会在部署时替换
+Endpoint = PLACEHOLDER_ENDPOINT:51820
+
+# 允许的 IP 段 (VPN 子网 + 板子 LAN)
+AllowedIPs = 10.0.0.0/24, 192.168.50.0/24
+
+# NAT 保活 (4G 环境必须)
+PersistentKeepalive = 25

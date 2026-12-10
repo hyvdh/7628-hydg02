@@ -202,7 +202,6 @@ void rs485_handle_cmd(uint64_t seq, uint8_t op, const uint8_t *params, int param
         tlv_add_u8(&w, 0x3A, ch[channel].p.parity);
         tlv_add_u8(&w, 0x3B, ch[channel].p.stop_bits);
         tlv_add_u8(&w, 0x3C, ch[channel].p.data_bits);
-        tlv_add_u8(&w, 0x3D, ch[channel].p.slave_addr);
         proto_send_ack(seq, 0x08, 0x01, 0x00, tlv, w.len);
     } else if (op == 0x02) {
         struct rs485_params p = ch[channel].p;
@@ -215,8 +214,11 @@ void rs485_handle_cmd(uint64_t seq, uint8_t op, const uint8_t *params, int param
             p.stop_bits = val[0];
         if (tlv_find(params, param_len, 0x3C, &val, &vlen) == 0 && vlen >= 1)
             p.data_bits = val[0];
-        if (tlv_find(params, param_len, 0x3D, &val, &vlen) == 0 && vlen >= 1)
-            p.slave_addr = val[0];
+        /* V3.1.6 6.8: Tag 3D 从站地址停用 (RTU 帧携带), 携带即拒绝 */
+        if (tlv_find(params, param_len, 0x3D, &val, &vlen) == 0) {
+            proto_send_ack(seq, 0x08, 0x02, 0x01, NULL, 0);
+            return;
+        }
         rs485_set_params(channel, &p);
         proto_send_ack(seq, 0x08, 0x02, 0x00, NULL, 0);
     } else {

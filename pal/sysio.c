@@ -182,20 +182,16 @@ uint64_t sys_ms(void)
 uint64_t sys_seq(void)
 {
 	static uint64_t last;
-	static int inited;
 	uint64_t now;
+	struct timespec ts;
 
-	if (!inited) {
-		/* 基准: 挂钟毫秒 (无 RTC 时不可靠, 但保证进程内严格递增) */
-		struct timespec ts;
-
-		clock_gettime(CLOCK_REALTIME, &ts);
-		last = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-		inited = 1;
-	}
-
-	now = sys_ms();			/* 单调基准 */
-	now = now > last ? now : last + 1;
+	/* 协议 2.2/3.3: 序列号 = 毫秒级时间戳且同毫秒严格递增。
+	 * 每次取挂钟毫秒 (校时后为真 Unix ms); 与上次取 max,
+	 * 相等则 +1 保证严格递增。 */
+	clock_gettime(CLOCK_REALTIME, &ts);
+	now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	if (now <= last)
+		now = last + 1;
 	last = now;
 	return now;
 }

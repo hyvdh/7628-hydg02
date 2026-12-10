@@ -190,6 +190,25 @@ void clk_apply_platform_time(uint64_t plat_ms)
 			   (int64_t)sys_ms()));
 }
 
+/* 墙钟毫秒; 时钟无效 (出厂 1970 态) 返回 0 */
+uint64_t clk_wall_ms(void)
+{
+	struct timeval tv;
+
+	gettimeofday(&tv, NULL);
+	if (tv.tv_sec < CLK_VALID_TS)
+		return 0;
+	return (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
+}
+
+int clk_time_valid(void)
+{
+	struct timeval tv;
+
+	gettimeofday(&tv, NULL);
+	return tv.tv_sec >= CLK_VALID_TS;
+}
+
 /* === 启动时同步 (GPS → 4G, 只做一次) ===
  * GPS 数据源为 gps_core 子系统 (唯一读者), 本模块不再直接开 /dev/gps */
 
@@ -220,10 +239,23 @@ static void clk_syspump(void)
 
 		memset(&tm, 0, sizeof(tm));
 		if (gps_get_time(&tm) == 0) {
-			sysclk_set_if_drifted(&tm);
-			clk_synced = 1;
-			printf("sysclk: GPS synced\n");
-			return;
+			int st = gps_get_fix_status();
+
+			if (st == 1) {
+				/* RMC 状态 A: 卫星授时, 完全可信 */
+				sysclk_set_if_drifted(&tm);
+				clk_synced = 1;
+				printf("sysclk: GPS synced (fix valid)\n");
+				return;
+			}
+			/* RMC 状态 V: 模块 RTC 陈旧风险 (实测慢 32h 污染过
+			 * Tag 0x55/0x61 校验) — 仅当时钟完全无效时应用
+			 * (保住 TLS notBefore), 不置 synced, 继续 4G/平台 */
+			if (!clk_time_valid()) {
+				sysclk_set_if_drifted(&tm);
+				printf("sysclk: GPS V-time applied (low trust)\n");
+			}
+			/* 不 return: 继续等 4G 基站校准 */
 		}
 
 		if (!gps_wait_done && now - boot_ms < 15000)
@@ -244,7 +276,8 @@ static void clk_syspump(void)
 	}
 
 	/* Phase 2: 平台校时调度
-	 * 启动完成后: +20min → +40min → +1h → 之后每 1h */
+	 * 注册成功后 5 秒立即首次校时 (快速修正 GPS V 状态陈旧时间),
+	 * 之后 +20min → +40min → +1h → 每 1h */
 	{
 		static const uint32_t sched_ms[] = {
 			20u * 60 * 1000,
@@ -255,12 +288,26 @@ static void clk_syspump(void)
 		static uint64_t next_plat_ms;
 		static uint64_t boot_ms;
 		static int inited;
+		static int synced_after_reg;
 
 		if (!inited) {
 			inited = 1;
 			boot_ms = sys_ms();
 			next_plat_ms = boot_ms + sched_ms[0];
 			sched_idx = 0;
+			return;
+		}
+
+		/* 注册成功后 5s: 立即首次平台校时 */
+		if (!synced_after_reg) {
+			if (online_get_state() != ONLINE_ONLINE)
+				return;
+			if (sys_ms() - boot_ms < 5000)
+				return;
+			synced_after_reg = 1;
+			printf("sysclk: post-register time sync\n");
+			proto_send_time_req();
+			next_plat_ms = sys_ms() + sched_ms[0];
 			return;
 		}
 

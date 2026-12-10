@@ -23,6 +23,8 @@
 #include <subsystems/net_info.h>
 #include <subsystems/status.h>
 #include <subsystems/console.h>
+#include <subsystems/intercom.h>
+#include <subsystems/wg.h>
 #include <sal/initcall.h>
 
 #include <stdio.h>
@@ -97,6 +99,12 @@ int proto_send_time_req(void)
 	return mqtt_publish(online_mqtt(), topic, msg, off, 1, 0);
 }
 
+/* 上行序列号 (2.2/3.3): 统一走 sys_seq (挂钟毫秒+严格递增) */
+uint64_t proto_next_upseq(void)
+{
+	return sys_seq();
+}
+
 int proto_send_ack(uint64_t seq, uint8_t func, uint8_t op,
 		   uint8_t rc, const uint8_t *tlv, int tlv_len)
 {
@@ -111,6 +119,32 @@ int proto_send_ack(uint64_t seq, uint8_t func, uint8_t op,
 	be64_put(msg + off, seq); off += 8;
 	msg[off++] = func;
 	msg[off++] = op;
+	msg[off++] = rc;
+	be16_put(msg + off, tlv_len); off += 2;
+	if (tlv_len) {
+		memcpy(msg + off, tlv, tlv_len);
+		off += tlv_len;
+	}
+
+	topic_resp_msg(topic, sizeof(topic));
+	return mqtt_publish(online_mqtt(), topic, msg, off, 1, 0);
+}
+
+/* 6.9: 0x87 对讲状态上报 (QoS1, 按序列号+会话ID去重由平台负责) */
+int proto_send_0x87(uint64_t seq, uint32_t session_id, uint8_t state,
+		    uint8_t rc, const uint8_t *tlv, int tlv_len)
+{
+	uint8_t msg[128];
+	char topic[64];
+	int off = 0;
+
+	if (tlv_len > 100)
+		return -1;
+
+	msg[off++] = PROTO_ID_INTERCOM_STAT;
+	be64_put(msg + off, seq); off += 8;
+	be32_put(msg + off, session_id); off += 4;
+	msg[off++] = state;
 	msg[off++] = rc;
 	be16_put(msg + off, tlv_len); off += 2;
 	if (tlv_len) {
@@ -216,9 +250,16 @@ static void handle_download(const uint8_t *p, int len)
 		if (sig)
 			printf("  SM2: yes\n");
 
-		/* MP3 走音频通道, 固件走 OTA 通道 */
+		/* 语音走音频槽位通道 (V3.1.6 6.2.1: 必带 Tag 0x66), 固件走 OTA */
 		if (file_type == PROTO_FILE_MP3) {
-			audio_handle_download(seq, url_s, sm3);
+			const uint8_t *sv;
+			uint16_t sl;
+			int slot = -1;
+
+			if (tlv_find(tlv, param_len, 0x66, &sv, &sl) == 0 &&
+			    sl == 1)
+				slot = sv[0];
+			audio_handle_download(seq, url_s, sm3, slot);
 			return;
 		}
 		/* 算法包 (0x02 人车 / 0x03 烟火): 视频处理器未接入,
@@ -284,8 +325,10 @@ static void handle_cmd(const uint8_t *p, int len)
 			const uint8_t *tv;
 			uint16_t tv_len;
 
-			/* 修订5 6.4: 带 Tag 0x16 = 平台校时回复 (不回 0x82) */
-			if (param_len >= 11 &&
+			/* 修订5 6.4: 带 Tag 0x16 = 平台校时回复 (不回 0x82)
+			 * 完整回复 = 16 08 <8B> 共 10 字节 (历史 >=11 恒假,
+			 * 平台校时从未被应用 — 2026-12-08 修复) */
+			if (param_len >= 10 &&
 			    tlv_find(tlv, param_len, 0x16, &tv, &tv_len) == 0 &&
 			    tv_len == 8) {
 				uint64_t plat_ms = 0;
@@ -297,12 +340,13 @@ static void handle_cmd(const uint8_t *p, int len)
 				return;		/* 校时回复: 不再应答 */
 			}
 
-			/* 空参数 = 时间查询: 应答设备当前时间 */
+			/* 空参数 = 时间查询: 应答设备当前墙钟时间
+			 * (sys_ms 是开机毫秒, 会被平台当成 1970 纪元) */
 			{
 				uint8_t tlv_buf[32];
 				struct tlv_writer w;
-				uint8_t vb[12];
-				uint64_t now = (uint64_t)sys_ms();
+				uint8_t vb[8];
+				uint64_t now = clk_wall_ms();
 
 				for (int i = 0; i < 8; i++)
 					vb[i] = (uint8_t)(now >> (56 - i * 8));
@@ -366,14 +410,35 @@ static void handle_cmd(const uint8_t *p, int len)
 	case 0x08:
 		rs485_handle_cmd(seq, op, p + 13, param_len);
 		break;
+
+	case 0x09:	/* 6.9.4: 对讲可用性查询 (4E/1B/4F) */
+		if (op == 0x01)
+			intercom_handle_query(seq);
+		else
+			proto_send_ack(seq, func, op, PROTO_RC_UNSUP,
+				       NULL, 0);
+		break;
 	case 0x0A:	/* 人车事件参数: 摄像头未接入, 暂不支持 */
 	case 0x0B:	/* 火情事件参数 */
 	case 0x11:	/* 断网缓存补传参数: 事件链未实现 */
 		proto_send_ack(seq, func, op, PROTO_RC_UNSUP, NULL, 0);
 		break;
 
-	case 0x12:	/* 业务确认 (3.3.1): 通知类, 不回 0x82; 记录确认 */
-		printf("proto: (func=%02x)\n", func);
+	case 0x12:
+		/* 业务确认 (3.3.1): 通知类不回 0x82; Tag 37 被确认序列号
+		 * → 清除太阳能告警等待 (其他待确认链路随事件链扩展) */
+		{
+			const uint8_t *v;
+			uint16_t vl;
+
+			if (tlv_find(p + 13, param_len, 0x37, &v, &vl) == 0 &&
+			    vl == 8)
+				solar_on_ack(be64_get(v));
+		}
+		break;
+
+	case 0x13:	/* V3.1.6 6.15 WireGuard 临时内网访问 */
+		wg_handle_cmd(seq, op, p + 13, param_len);
 		break;
 
 	case 0x0C:
@@ -398,9 +463,9 @@ static void handle_cmd(const uint8_t *p, int len)
 			 * 0x05 固件OTA 0x07 时间段       → 0x50
 			 * 0x08 RS485 0x0C 4G 0x0D 路由 0x0E 太阳能
 			 * 0x10 设备状态                  → 0x91 */
-			caps[0] = 0x0F;	/* 0x01,0x02,0x03,0x04 */
-			caps[1] = 0x50;	/* 0x05,0x07 (0x06算法包不支持) */
-			caps[2] = 0x91;	/* 0x08,0x0C,0x0D,0x0E,0x10 */
+			caps[0] = 0x5F;	/* 0x01,0x02,0x03,0x04,0x05,0x07 */
+			caps[1] = 0xB9;	/* 0x09对讲 + 0x0C,0x0D,0x0E,0x10 (0x06算法包不支持) */
+			caps[2] = 0x04;	/* 0x13 WireGuard */
 			/* 0x09对讲 0x0A人车 0x0B火情 0x11缓存 0x12确认: 不支持 */
 			tlv_writer_init(&w, tlv_buf, sizeof(tlv_buf));
 			tlv_add(&w, 0x25, caps, sizeof(caps));
@@ -480,6 +545,25 @@ void proto_on_mqtt_msg(const char *topic, const uint8_t *payload, int len)
 
 	id = payload[0];
 
+	/* 3.3 传输层去重: 业务下行 (0x02/0x04/0x05/0x06) 按序列号,
+	 * 最近 256 个; 重投直接丢弃 (平台 QoS1 重发不重复执行) */
+	if ((id == PROTO_ID_CMD || id == PROTO_ID_DL ||
+	     id == PROTO_ID_MODBUS || id == PROTO_ID_INTERCOM) &&
+	    len >= 9) {
+		static uint64_t seen[256];
+		static int seen_idx;
+		uint64_t dlseq = be64_get(payload + 1);
+		int i;
+
+		for (i = 0; i < 256; i++)
+			if (seen[i] == dlseq && dlseq != 0) {
+				printf("proto: dup downlink seq, drop\n");
+				return;
+			}
+		seen[seen_idx] = dlseq;
+		seen_idx = (seen_idx + 1) % 256;
+	}
+
 	/* 按方向位判断: 下行 bit7=0。
 	 * 例外: 平台正常运行期间会下发 0x84 状态查询 → 应答实际版本 */
 	if (id & 0x80) {
@@ -537,9 +621,73 @@ void proto_on_mqtt_msg(const char *topic, const uint8_t *payload, int len)
 	case 0xC1:
 		console_handle_msg(payload, len);
 		break;
-	case PROTO_ID_INTERCOM:
-		printf("proto: 0x06 intercom (not yetnot implemented)\n");
+	case PROTO_ID_INTERCOM: {
+		/* 6.9 V3.1.6+A.9 对讲控制 (TLV: 51/52/53/55 必带)
+		 * op01: 06|seq8|01|sid4|param_len2|TLV
+		 * op02: 06|seq8|02|sid4 (14B 固定) */
+		uint64_t iseq;
+		uint32_t sid;
+		uint8_t iop;
+
+		if (len < 14)
+			break;
+		iseq = be64_get(payload + 1);
+		iop = payload[9];
+		sid = be32_get(payload + 10);
+
+		if (iop == IC_OP_START) {
+			uint16_t plen;
+			const uint8_t *tlv;
+			const uint8_t *v;
+			uint16_t vl;
+			const uint8_t *push = NULL, *pull = NULL;
+			uint16_t push_l = 0, pull_l = 0;
+			uint64_t expire = 0;
+
+			if (len < 16)
+				break;
+			plen = be16_get(payload + 14);
+			if (16 + (int)plen > len) {
+				intercom_handle_start_bad(iseq, sid);
+				break;
+			}
+			tlv = payload + 16;
+			if (tlv_find(tlv, plen, IC_TAG_PUSH_URL, &v,
+				     &vl) == 0 && vl < 256 && vl > 0) {
+				push = v;
+				push_l = vl;
+			}
+			if (tlv_find(tlv, plen, IC_TAG_PULL_URL, &v,
+				     &vl) == 0 && vl < 256 && vl > 0) {
+				pull = v;
+				pull_l = vl;
+			}
+			if (tlv_find(tlv, plen, IC_TAG_EXPIRE, &v,
+				     &vl) == 0 && vl == 8) {
+				int i;
+
+				for (i = 0; i < 8; i++)
+					expire = (expire << 8) | v[i];
+			}
+			if (!push || !pull || !expire) {
+				intercom_handle_start_bad(iseq, sid);
+				break;
+			}
+			{
+				char push_s[256], pull_s[256];
+
+				memcpy(push_s, push, push_l);
+				push_s[push_l] = 0;
+				memcpy(pull_s, pull, pull_l);
+				pull_s[pull_l] = 0;
+				intercom_handle_start(iseq, sid, push_s,
+						      pull_s, expire);
+			}
+		} else if (iop == IC_OP_STOP) {
+			intercom_handle_stop(iseq, sid);
+		}
 		break;
+	}
 	default:
 		printf("proto: not downlink %02x\n", id);
 		break;
