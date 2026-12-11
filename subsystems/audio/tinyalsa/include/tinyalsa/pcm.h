@@ -310,6 +310,9 @@ int pcm_wait(struct pcm *pcm, int timeout);
 
 long pcm_get_delay(struct pcm *pcm);
 
+/* 累计 underrun 次数 (EPIPE 自恢复路径计数) */
+unsigned int pcm_get_underruns(const struct pcm *pcm);
+
 #if defined(__cplusplus)
 }  /* extern "C" */
 #endif

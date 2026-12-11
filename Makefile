@@ -71,6 +71,12 @@ hydg02: $(ALL_OBJ)
 	@echo "  CC      $<"
 	@$(CC) $(CFLAGS) -c -o $@ $<
 
+# minimp3: 浮点 DCT/合成滤波在无 FPU 的 24kc 上全软浮点,
+# -Os 下实测解码占实时 83% (xrun 源头) — 该文件单独 -O3 -ffast-math
+minimp3/minimp3.o: minimp3/minimp3.c
+	@echo "  CC(O3)  $<"
+	@$(CC) $(filter-out -Os,$(CFLAGS)) -O3 -ffast-math -c -o $@ $<
+
 clean:
 	@echo "  CLEAN"
 	@rm -f $(ALL_OBJ) $(ALL_DEPS) hydg02

@@ -30,5 +30,6 @@ void audio_player_stop(void);
 /* 6.9 对讲拉流播放: mono 48k 帧 → stereo persistent PCM (网络线程调用) */
 int audio_intercom_write(const int16_t *mono, int frames);
 void audio_intercom_done(void);	/* 会话结束停 DMA */
+unsigned int audio_intercom_underruns(void);	/* 累计 xrun (诊断) */
 
 #endif

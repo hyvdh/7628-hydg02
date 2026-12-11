@@ -207,6 +207,20 @@ void *net_thread_fn(void *arg)
 		int rx_e_n = 0;
 		uint64_t last_stat = sys_ms();
 
+		/* 延迟守护: 写透式架构下浏览器声卡 48k 与本机 DAC
+		 * 48k 的 ±ppm 时钟差积压在 ZLM (TCP 背压) → 端到端
+		 * 延迟随会话增长. lag = 墙钟流逝 - RTP ts 流逝
+		 * (相对首包锚定); 超标时丢静音帧加速读 TCP →
+		 * ZLM 积压排空 → lag 收敛 (NetEQ accelerate 思想) */
+		int lag_init = 0;
+		uint32_t ts_anchor = 0;
+		uint64_t wall_anchor = 0;
+		int32_t lag_ema = 0;
+		int32_t drop_budget_ms = 0;
+		int was_drop_speech = 0;
+		long long drop_total_ms = 0;
+		unsigned int xr_last = 0;
+
 		S.last_rx_ms = sys_ms();
 		while (S.threads_run) {
 			int len = rtsp_read_rtp(&S.pull_c, rtp_pkt,
@@ -270,11 +284,11 @@ void *net_thread_fn(void *arg)
 						    IC_MAX_DECODE, 0);
 
 				if (n > 0) {
-					/* 能量检测: 阈值 RMS>22 — 语音起始
-					 * 爬坡段也触发 (之前 224 太高,
-					 * "你好"开头几百 ms 漏过) */
+					/* 能量 (RMS², 采样 1/8): AES 触发 +
+					 * 延迟守护裁剪判定 + RXE 统计共用 */
 					int64_t sq = 0;
 					int si, sc = 0;
+					int speech;
 
 					for (si = 0; si < n; si += 8) {
 						sq += (int64_t)
@@ -284,18 +298,11 @@ void *net_thread_fn(void *arg)
 					}
 					rx_e_sq += sq;
 					rx_e_n += sc;
-					if (rx_e_n >= 6000) {
-						printf("intercom: RXE %lld t=%u\n",
-						       (long long)(rx_e_sq / rx_e_n),
-						       (unsigned)(sys_ms() / 1000));
-						rx_e_sq = 0;
-						rx_e_n = 0;
-					}
+					speech = sc > 0 && sq / sc > 500;
 					{
-						static int burst_on, low_cnt;
+						static int low_cnt;
 
-						if (sc > 0 && sq / sc > 500) {
-							S.last_play_ms = sys_ms();
+						if (speech) {
 							if (!low_cnt)
 								printf("intercom: BURST seq=%u ts=%u rms2=%lld\n",
 								       rh.seq, (unsigned)rh.ts,
@@ -305,15 +312,86 @@ void *net_thread_fn(void *arg)
 							low_cnt = 0;
 						}
 					}
-					audio_intercom_write(dec_pcm, n);
+
+					/* === 延迟守护: lag 超标丢静音帧,
+					 * 紧急 (lag>600ms) 才裁语音帧;
+					 * 语音裁剪首帧写 5ms 淡出前缀,
+					 * 恢复帧首 5ms 淡入 (防咔哒) === */
+					if (!lag_init) {
+						ts_anchor = rh.ts;
+						wall_anchor = sys_ms();
+						lag_init = 1;
+					}
+					{
+						int32_t lag =
+							(int32_t)(sys_ms() -
+								  wall_anchor) -
+							(int32_t)(rh.ts -
+								  ts_anchor) / 48;
+
+						lag_ema += (lag - lag_ema) / 8;
+					}
+					if (lag_ema > 250 &&
+					    drop_budget_ms < lag_ema - 150)
+						drop_budget_ms =
+							lag_ema - 150;
+					if (drop_budget_ms > 0 &&
+					    (!speech || lag_ema > 600)) {
+						if (speech &&
+						    !was_drop_speech) {
+							int fn = n < 240 ?
+								 n : 240;
+							int16_t fade[240];
+							int fi;
+
+							for (fi = 0; fi < fn;
+							     fi++)
+								fade[fi] = (int16_t)(
+									(int32_t)dec_pcm[fi] *
+									(fn - fi) / fn);
+							audio_intercom_write(fade,
+									     fn);
+							was_drop_speech = 1;
+						}
+						drop_budget_ms -= n / 48;
+						drop_total_ms += n / 48;
+					} else {
+						if (was_drop_speech) {
+							int fn = n < 240 ?
+								 n : 240;
+							int fi;
+
+							for (fi = 0; fi < fn;
+							     fi++)
+								dec_pcm[fi] = (int16_t)(
+									(int32_t)dec_pcm[fi] *
+									fi / fn);
+							was_drop_speech = 0;
+						}
+						if (speech)
+							S.last_play_ms =
+								sys_ms();
+						audio_intercom_write(dec_pcm,
+								     n);
+					}
 					rx_dec += n;
 					S.last_rx_ms = sys_ms();
 					S.got_first_rx = 1;
 				}
 			}
 			if (sys_ms() - last_stat > 5000) {
-				printf("intercom: RX %lldpkts %lldB dec %lldfr\n",
-				       rx_pkts, rx_bytes, rx_dec);
+				unsigned int xr_now =
+					audio_intercom_underruns();
+
+				printf("intercom: RX %lldpkts %lldB dec %lldfr dly=%dms drop=%lldms xr=+%u rxe=%lld\n",
+				       rx_pkts, rx_bytes, rx_dec,
+				       (int)lag_ema, drop_total_ms,
+				       xr_now - xr_last,
+				       rx_e_n ? (long long)(rx_e_sq / rx_e_n)
+					      : 0);
+				xr_last = xr_now;
+				rx_e_sq = 0;
+				rx_e_n = 0;
 				last_stat = sys_ms();
 			}
 		}
@@ -502,7 +580,7 @@ void *cap_thread_fn(void *arg)
 				(acc_fill - IC_FRAME) * sizeof(int16_t));
 			acc_fill -= IC_FRAME;
 		}
-		if (sys_ms() - last_cap_stat > 1000) {
+		if (sys_ms() - last_cap_stat > 5000) {
 			printf("intercom: CAP raw=%lld push=%lld sup=%d/%d\n",
 			       cap_raw_n ? cap_raw_sq / cap_raw_n : -1,
 			       cap_push_n ? cap_push_sq / cap_push_n : -1,

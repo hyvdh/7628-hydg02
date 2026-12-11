@@ -371,22 +371,16 @@ void audio_handle_download(uint64_t seq, const char *url,
 	audio_slot_download(seq, url, sm3, (uint8_t)slot);
 }
 
-/* === WAV 播放 (参考 audio_test, 直接在主进程播放) === */
-
-#include <fcntl.h>
-#include <tinyalsa/pcm.h>
-
-#define AUD_PERIOD_SZ	1024
-#define AUD_PERIOD_CNT	4
-
-/* === WAV 播放 (pthread 线程, 不用 fork/system) === */
+/* === WAV/MP3 播放 (pthread 线程, 不用 fork/system) ===
+ * 缓冲 8×1024 帧 = 170ms: 吸收系统负载爆发
+ * (MQTT SM2 软浮点解密可抢占 50-200ms → 浅缓冲 xrun) */
 
 #include <fcntl.h>
 #include <pthread.h>
 #include <tinyalsa/pcm.h>
 
 #define AUD_PERIOD_SZ	1024
-#define AUD_PERIOD_CNT	4
+#define AUD_PERIOD_CNT	8
 
 static pthread_t play_thread;
 static struct pcm *persistent_pcm = NULL;	/* 启动时打开, 永不关闭 */
@@ -414,57 +408,84 @@ static void audio_sig_handler(int sig)
 /* ===== V3.1.6: minimp3 流式解码 + 任意采样率 → 48k stereo 重采样 ===== */
 #include "minimp3.h"
 
-/* 线性插值重采样器: 输入帧流 → 48k 输出
- * step = in_rate/48000 (每输出帧消耗的输入帧数) */
+/* 定点线性插值重采样器: 输入帧流 → 48k 输出
+ * (MT7628 无 FPU — double 软浮点每采样 ~100+ 周期, 全部改 Q32 定点)
+ *
+ * 结构: 每输入帧的输出数由比率累加器 out_acc 决定
+ * (out_acc += 48000<<32/in_rate; 本帧输出 = 新旧 floor 之差)
+ * — 精确比率 (16k→48k=3) 无逐周期漂移 (相位法截断会 4/周期);
+ *   非精确比率误差 ≤ 毫帧级/30min。插值相位由全局输出序号
+ *   m×step (in_rate<<32/48000) 低 32 位直接给出, 无累积误差。
+ * in_rate ≥ 8k → 每帧输出 ≤ 6 < cap */
 struct rsmp {
-	double step;
-	double t;			/* 下一输出在 prev→cur 区间位置 [0,1) */
+	uint64_t ratio_q32;		/* 48000<<32/in_rate: 每输入帧输出增量 */
+	uint64_t out_acc;		/* 累计输出位置 Q32 */
+	uint64_t out_k;		/* 全局输出序号 */
 	int32_t prev[2];
+	int in_rate;
 	int primed;
 };
 
 static void rsmp_init(struct rsmp *r, int in_rate)
 {
 	memset(r, 0, sizeof(*r));
-	r->step = in_rate > 0 ? (double)in_rate / 48000.0 : 1.0;
+	if (in_rate <= 0)
+		in_rate = 48000;
+	r->in_rate = in_rate;
+	r->ratio_q32 = ((uint64_t)48000 << 32) / (uint64_t)in_rate;
 }
 
 /* 送入一帧 (mono: in[0]; stereo: in[0],in[1]) → 产出 0..cap 输出帧(stereo) */
 static int rsmp_push(struct rsmp *r, int ch, const int16_t *in,
 		     int16_t *out, int cap)
 {
-	int n = 0;
 	int32_t c0 = in[0], c1 = ch > 1 ? in[1] : in[0];
+	uint64_t old_floor, n;
 
 	if (!r->primed) {
 		r->prev[0] = c0;
 		r->prev[1] = c1;
 		r->primed = 1;
+		r->out_acc = 0;
+		r->out_k = 0;
 		return 0;			/* 首帧建基准 */
 	}
-	while (r->t < 1.0 && n < cap) {
-		double f = r->t;
-		int32_t s0 = (int32_t)(r->prev[0] + (c0 - r->prev[0]) * f);
-		int32_t s1 = (int32_t)(r->prev[1] + (c1 - r->prev[1]) * f);
+	old_floor = r->out_acc >> 32;
+	r->out_acc += r->ratio_q32;
+	n = (r->out_acc >> 32) - old_floor;	/* 本帧输出数 */
+	if (n > (uint64_t)cap)
+		n = cap;			/* 防御 (比率<cap 构造保证) */
+	for (uint64_t j = 0; j < n; j++) {
+		/* 相位 = (m×in_rate mod 48000)/48000 — 整数精确,
+		 * 精确比率边界无 1-LSB 翻转 (m×Q32截断step 会翻) */
+		uint64_t m = r->out_k + j;
+		uint32_t ph = (uint32_t)((m * (uint64_t)r->in_rate) %
+					 48000);
+		uint32_t f = (uint32_t)(((uint64_t)ph << 16) / 48000);
+		int32_t d0 = c0 - r->prev[0], d1 = c1 - r->prev[1];
 
-		out[n * 2] = (int16_t)s0;
-		out[n * 2 + 1] = (int16_t)s1;
-		n++;
-		r->t += r->step;
+		out[j * 2] = (int16_t)(r->prev[0] +
+			 (int32_t)(((int64_t)d0 * f) >> 16));
+		out[j * 2 + 1] = (int16_t)(r->prev[1] +
+			 (int32_t)(((int64_t)d1 * f) >> 16));
 	}
-	r->t -= 1.0;
+	r->out_k += n;
 	r->prev[0] = c0;
 	r->prev[1] = c1;
-	return n;
+	return (int)n;
 }
 
-/* MP3 流式解码源 */
+/* MP3 流式解码源: 整文件预读 RAM (JFFS2 NOR 读在解码循环内
+ * 会毫秒级停顿 → xrun; ≤3MB 软限额, 128MB RAM 无压力;
+ * 预读失败回退 fread 流式) */
 #define MP3_INBUF_SZ	(16 * 1024)
 struct mp3_src {
 	mp3dec_t dec;
 	uint8_t in[MP3_INBUF_SZ];
 	size_t in_len;
 	int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+	uint8_t *mem;			/* 整文件 RAM 预读 */
+	size_t mem_len, mem_pos;
 	int rate, ch;
 	int eof;
 };
@@ -476,6 +497,27 @@ static void mp3_src_init(struct mp3_src *m, FILE *fp)
 	m->rate = 0;
 	m->ch = 1;
 	m->eof = 0;
+	free(m->mem);
+	m->mem = NULL;
+	m->mem_len = m->mem_pos = 0;
+	fseek(fp, 0, SEEK_END);
+	{
+		long sz = ftell(fp);
+
+		if (sz > 0 && sz <= 8 * 1024 * 1024) {
+			m->mem = malloc((size_t)sz);
+			if (m->mem) {
+				fseek(fp, 0, SEEK_SET);
+				if (fread(m->mem, 1, (size_t)sz, fp) ==
+					    (size_t)sz)
+					m->mem_len = (size_t)sz;
+				else {
+					free(m->mem);
+					m->mem = NULL;
+				}
+			}
+		}
+	}
 	fseek(fp, 0, SEEK_SET);
 }
 
@@ -493,9 +535,21 @@ static int mp3_src_read(struct mp3_src *m, FILE *fp, int16_t *out)
 			m->in_len -= info.frame_bytes;
 		}
 		if (m->in_len < MP3_INBUF_SZ) {
-			size_t add = fread(m->in + m->in_len, 1,
-					   MP3_INBUF_SZ - m->in_len, fp);
+			size_t add;
 
+			if (m->mem) {
+				size_t avail = m->mem_len - m->mem_pos;
+
+				add = MP3_INBUF_SZ - m->in_len;
+				if (add > avail)
+					add = avail;
+				memcpy(m->in + m->in_len,
+				       m->mem + m->mem_pos, add);
+				m->mem_pos += add;
+			} else {
+				add = fread(m->in + m->in_len, 1,
+					    MP3_INBUF_SZ - m->in_len, fp);
+			}
 			m->in_len += add;
 			if (add == 0 && info.frame_bytes == 0 && got == 0) {
 				m->eof = 1;
@@ -520,28 +574,47 @@ static int mp3_src_read(struct mp3_src *m, FILE *fp, int16_t *out)
 static int16_t hold_ring[HOLD_FRAMES * 2];
 static int h_head, h_cnt;
 
-/* 产出输出帧 (48k stereo): 淡入/音量即时应用, 先入保持环,
- * 环满写出最旧; skip_out>0 时按断点续播丢弃. 返回 -1=写失败 */
+/* 输出行缓冲: 满块一次 pcm_writei — 之前逐帧写 (48000 syscall/s,
+ * 580MHz MIPS 上 50-120% CPU) 是 MP3 播放杂音/破音的根因 */
+#define OUT_LINE_FRAMES	AUD_PERIOD_SZ
+static int16_t out_line[OUT_LINE_FRAMES * 2];
+static int out_fill;
+
+static int line_flush(struct pcm *pcm)
+{
+	if (out_fill <= 0)
+		return 0;
+	if (pcm_writei(pcm, out_line, out_fill) < 0)
+		return -1;
+	out_fill = 0;
+	return 0;
+}
+
+/* 产出输出帧 (48k stereo): 淡入/音量定点应用, 先入保持环,
+ * 环满弹出最旧入行缓冲, 行满整块写出; skip_out>0 时按断点续播丢弃.
+ * 返回 -1=写失败 */
 static int emit_out_frame(struct pcm *pcm, int16_t s0, int16_t s1,
-			  double volume, int64_t fpos, int64_t fin_frames,
+			  int gain_q15, int64_t fpos, int64_t fin_frames,
 			  int64_t *skip_out)
 {
-	double g;
-
 	if (skip_out && *skip_out > 0) {
 		(*skip_out)--;
 		return 0;
 	}
-	g = volume;
 	if (fin_frames > 0 && fpos < fin_frames)
-		g *= (double)fpos / (double)fin_frames;
-	s0 = (int16_t)(s0 * g);
-	s1 = (int16_t)(s1 * g);
+		gain_q15 = (int32_t)((int64_t)gain_q15 * fpos / fin_frames);
+	s0 = (int16_t)(((int32_t)s0 * gain_q15) >> 15);
+	s1 = (int16_t)(((int32_t)s1 * gain_q15) >> 15);
 	if (h_cnt == HOLD_FRAMES) {
-		if (pcm_writei(pcm, hold_ring + h_head * 2, 1) < 0)
-			return -1;
+		out_line[out_fill * 2] = hold_ring[h_head * 2];
+		out_line[out_fill * 2 + 1] = hold_ring[h_head * 2 + 1];
+		out_fill++;
 		h_head = (h_head + 1) % HOLD_FRAMES;
 		h_cnt--;
+		if (out_fill == OUT_LINE_FRAMES) {
+			if (line_flush(pcm) != 0)
+				return -1;
+		}
 	}
 	hold_ring[((h_head + h_cnt) % HOLD_FRAMES) * 2] = s0;
 	hold_ring[((h_head + h_cnt) % HOLD_FRAMES) * 2 + 1] = s1;
@@ -549,24 +622,33 @@ static int emit_out_frame(struct pcm *pcm, int16_t s0, int16_t s1,
 	return 0;
 }
 
-/* EOF 排空保持环: 线性淡出到零 */
+/* EOF 排空: 保持环经行缓冲线性淡出到零 (整块写出) */
 static int drain_hold(struct pcm *pcm)
 {
 	int total = h_cnt, k, rc = 0;
 
 	for (k = 0; k < total; k++) {
-		double g = 1.0 - (double)k / (total > 0 ? total : 1);
-		int16_t w[2];
+		int32_t g = 32767 - (int32_t)(32767LL * k /
+					      (total > 0 ? total : 1));
+		int16_t w0 = (int16_t)(((int32_t)hold_ring[h_head * 2] *
+					g) >> 15);
+		int16_t w1 = (int16_t)(((int32_t)hold_ring[h_head * 2 + 1] *
+					g) >> 15);
 
-		w[0] = (int16_t)(hold_ring[h_head * 2] * g);
-		w[1] = (int16_t)(hold_ring[h_head * 2 + 1] * g);
-		if (pcm_writei(pcm, w, 1) < 0) {
-			rc = -1;
-			break;
+		if (out_fill == OUT_LINE_FRAMES) {
+			if (line_flush(pcm) != 0) {
+				rc = -1;
+				break;
+			}
 		}
+		out_line[out_fill * 2] = w0;
+		out_line[out_fill * 2 + 1] = w1;
+		out_fill++;
 		h_head = (h_head + 1) % HOLD_FRAMES;
 		h_cnt--;
 	}
+	if (line_flush(pcm) != 0)
+		rc = -1;
 	h_cnt = 0;
 	return rc;
 }
@@ -671,12 +753,15 @@ static void *play_thread_fn(void *arg)
 	unsigned rate = 48000, ch = 1, bits = 16;
 	struct pcm_config cfg;
 	struct pcm *pcm;
-	double volume;
 	int i;
 
 	int repeat;
 	int play_round;
 	uint32_t skip_s;
+	uint32_t xrun0;
+	uint64_t dec_cpu_ms = 0;	/* MP3 解码累计 CPU ms */
+	int64_t total_out = 0;		/* 实际产出 48k 帧数 */
+	uint64_t play_t0_ms = 0;	/* xrun 定位时间戳基准 */
 
 	snprintf(path, sizeof(path), "%s", params[0]);
 	vol = (uint8_t)atoi(params[1]);
@@ -684,7 +769,6 @@ static void *play_thread_fn(void *arg)
 	skip_s = (uint32_t)atoi(params[3]);
 	if (repeat < 1)
 		repeat = 1;
-	volume = vol >= 10 ? 1.0 : vol / 10.0;
 	free(params[0]);
 	free(params[1]);
 	free(params[2]);
@@ -784,13 +868,22 @@ static void *play_thread_fn(void *arg)
 		}
 	}
 
+	xrun0 = pcm_get_underruns(pcm);
+	{
+		uint64_t ps = sys_ms();
+
+		play_t0_ms = ps;
+	}
+
 	/* ==== 统一播放: WAV/MP3 → 重采样 48k stereo → persistent PCM
 	 * Pop 抑制: 每遍 200ms 前导静默 + 80ms 淡入 + 50ms 淡出(保持环)
-	 * 断点续播 skip_s: 按输出帧丢弃 (两种格式统一) */
+	 * 断点续播 skip_s: 按输出帧丢弃 (两种格式统一)
+	 * 性能: 定点重采样 + 行缓冲整块写 (MP3 播放破音修复) ==== */
 	{
 		static struct mp3_src msrc;		/* 单播放线程 */
 		int16_t src[1152 * 2];		/* 原生帧 (≤1152帧×2ch) */
 		int64_t skip_out = (int64_t)skip_s * 48000;
+		int gain_q15 = vol >= 10 ? 32767 : (vol << 15) / 10;
 
 		for (play_round = 0; play_round < repeat; play_round++) {
 			struct rsmp rs;
@@ -801,10 +894,16 @@ static void *play_thread_fn(void *arg)
 			uint64_t last_write_ms = sys_ms();
 
 			h_head = h_cnt = 0;
-			memset(&rs, 0, sizeof(rs));
-			rs.step = 1.0;
+			out_fill = 0;
+			if (file_fmt == 1)
+				rsmp_init(&rs, src_rate);	/* WAV 头率 */
+			else
+				memset(&rs, 0, sizeof(rs));	/* MP3 首帧后定 */
+			/* 遍间隔: 50ms sleep + 前导静默阻塞写 (卡速节奏)
+			 * 补足间隙 — 原 200ms sleep 会排干 170ms 缓冲
+			 * → 遍边界 xrun (静音内容, 听感无害, 计数不美) */
 			if (play_round > 0)
-				usleep(200000);		/* 遍间 200ms */
+				usleep(50000);
 			if (file_fmt == 1) {
 				fseek(fp, data_off, SEEK_SET);
 			} else {
@@ -841,7 +940,10 @@ static void *play_thread_fn(void *arg)
 					sch = ch;
 					sp = src;
 				} else {
+					uint64_t t0 = sys_ms();
+
 					n = mp3_src_read(&msrc, fp, src);
+					dec_cpu_ms += sys_ms() - t0;
 					sch = msrc.ch;
 					sp = src;
 					if (src_rate == 0 && n > 0) {
@@ -865,11 +967,26 @@ static void *play_thread_fn(void *arg)
 						if (emit_out_frame(pcm,
 							       out[k * 2],
 							       out[k * 2 + 1],
-							       volume, fpos,
+							       gain_q15,
+							       fpos,
 							       fin_frames,
 							       &skip_out) != 0)
 							goto play_done;
 						fpos++;
+					}
+				}
+
+				/* xrun 定位: 变化即打印 (相对本遍起点) */
+				{
+					static unsigned int xr_last;
+					unsigned int xr = pcm_get_underruns(pcm);
+
+					if (xr != xr_last) {
+						printf("audio: xrun +%u @%lums\n",
+						       xr - xr_last,
+						       (unsigned long)(sys_ms() -
+								       play_t0_ms));
+						xr_last = xr;
 					}
 				}
 
@@ -880,6 +997,7 @@ static void *play_thread_fn(void *arg)
 				}
 				last_write_ms = sys_ms();
 			}
+			total_out += fpos;
 
 			/* EOF: 排空保持环并线性淡出 */
 			if (drain_hold(pcm) != 0)
@@ -887,16 +1005,22 @@ static void *play_thread_fn(void *arg)
 		}
 	}
 play_done:
+	{
+		uint32_t xrun_end = pcm_get_underruns(pcm);
 
-	/* 停止 PCM DMA — 防止下次使用时死锁 */
-	if (pcm == persistent_pcm) {
-		pcm_stop(pcm);	/* DROP: 停 DMA, 丢弃残留数据 */
-	} else {
-		pcm_close(pcm);
+		/* 停止 PCM DMA — 防止下次使用时死锁 */
+		if (pcm == persistent_pcm) {
+			pcm_stop(pcm);	/* DROP: 停 DMA, 丢弃残留数据 */
+		} else {
+			pcm_close(pcm);
+		}
+		fclose(fp);
+		usleep(300000);
+		printf("audio: done xruns=%u (was %u) dec=%lums play=%lldms\n",
+		       xrun_end, xrun0,
+		       (unsigned long)dec_cpu_ms,
+		       (long long)(total_out * 1000 / 48000));
 	}
-	fclose(fp);
-	usleep(300000);
-	printf("audio: done\n");
 	play_result = 0;
 	play_running = 0;
 	play_stop_flag = 0;
@@ -1077,4 +1201,12 @@ void audio_intercom_done(void)
 {
 	if (persistent_pcm && pcm_is_ready(persistent_pcm))
 		pcm_stop(persistent_pcm);
+}
+
+/* 对讲播放累计 underrun 次数 (延迟守护/欠载诊断) */
+unsigned int audio_intercom_underruns(void)
+{
+	if (!persistent_pcm)
+		return 0;
+	return pcm_get_underruns(persistent_pcm);
 }

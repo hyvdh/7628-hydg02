@@ -1478,3 +1478,8 @@ long pcm_get_delay(struct pcm *pcm)
     return pcm->pcm_delay;
 }
 
+unsigned int pcm_get_underruns(const struct pcm *pcm)
+{
+    return pcm ? (unsigned int)pcm->underruns : 0;
+}
+
