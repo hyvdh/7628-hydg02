@@ -19,6 +19,7 @@
 #include <subsystems/wg.h>
 #include <net/mqtt.h>
 #include <net/https.h>
+#include <net/net.h>
 #include <pal/config.h>
 #include <pal/sysio.h>
 #include <common/tlv.h>
@@ -284,6 +285,31 @@ void online_pump(void)
 		const char *imei = conf_get("imei", "000000000000001");
 		const char *ca = conf_get("ca_cert", "");
 
+		/* 启动就绪门: 首个 access 前等 4G 附着 + 真实 IMEI
+		 * (原启动即发 → 占位 IMEI + 无路由必败 → 硬等 30s,
+		 *   实测拖慢注册 ~30s)。门限 20s, 超时降级直发;
+		 * 重试再入 (gate 已老) 直接过 — 不影响退避节奏 */
+		{
+			static uint64_t gate_start_ms, gate_log_ms;
+			const char *im = conf_get("imei", "");
+			int imei_bad = !im[0] ||
+				       !strcmp(im, "666666666666666") ||
+				       !strcmp(im, "000000000000001");
+
+			if (!gate_start_ms)
+				gate_start_ms = now;
+			if (now - gate_start_ms < 20000 &&
+			    (imei_bad || !net_uplink_online())) {
+				if (now - gate_log_ms > 5000) {
+					gate_log_ms = now;
+					printf("online: gating 4g/imei %us\n",
+					       (unsigned)((now - gate_start_ms) /
+							  1000));
+				}
+				return;
+			}
+		}
+
 		/* TLS 时钟保护: 4G NITZ 偏差可达数天, 时钟早于证书
 		 * notBefore 时 mbedtls 必拒 — 强制设为安全下限 */
 		{
@@ -483,9 +509,14 @@ mqtt_config:
 
 retry:
 	fail_count++;
+	/* 路由在但 access 连败 = 模组数据路径半死 (热重启典型):
+	 * 主动 hangup+dial 重建 PDP (内部 30s 节流) */
+	if (net_uplink_online())
+		net_uplink_recover();
 	{
 		int delay = (fail_count >= 10) ? 300000 :
-			    (fail_count >= 5) ? 60000 : 30000;
+			    (fail_count >= 5) ? 60000 :
+			    (fail_count >= 3) ? 30000 : 8000;
 
 		st = ONLINE_BACKOFF;
 		backoff_until_ms = now + delay;

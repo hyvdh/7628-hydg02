@@ -23,6 +23,9 @@ static int https_wait(struct https_ctx *c, int timeout_ms);
 #include <fcntl.h>
 #include <poll.h>
 #include <errno.h>
+#include <netdb.h>
+#include <sys/types.h>
+#include <sys/socket.h>
 
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
@@ -39,6 +42,54 @@ struct https_ctx {
 	mbedtls_entropy_context entropy;
 	int tls;			/* 1=https */
 };
+
+/* 有限建连: 半死链路 (热重启模组 PDP 半活) 上 TCP connect 可无限
+ * 挂起 — SYN 无响应实测等 70s+, 掩盖重试/PDP 恢复机制。
+ * 非阻塞 connect + 10s poll 上限。mbedtls_net_context 即 {int fd} */
+static int bounded_connect(mbedtls_net_context *net, const char *host,
+			   const char *port)
+{
+	struct addrinfo hints, *res = NULL;
+	struct pollfd pfd;
+	int fd, rc, err;
+	socklen_t el;
+
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host, port, &hints, &res) != 0 || !res)
+		return -1;
+	fd = socket(res->ai_family, res->ai_socktype, 0);
+	if (fd < 0) {
+		freeaddrinfo(res);
+		return -1;
+	}
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+	rc = connect(fd, res->ai_addr, res->ai_addrlen);
+	freeaddrinfo(res);
+	if (rc != 0 && errno != EINPROGRESS) {
+		close(fd);
+		return -1;
+	}
+	if (rc != 0) {
+		memset(&pfd, 0, sizeof(pfd));
+		pfd.fd = fd;
+		pfd.events = POLLOUT;
+		if (poll(&pfd, 1, 10000) <= 0) {
+			close(fd);
+			return -1;
+		}
+		err = 0;
+		el = sizeof(err);
+		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 ||
+		    err != 0) {
+			close(fd);
+			return -1;
+		}
+	}
+	net->fd = fd;
+	return 0;
+}
 
 /* 解析 URL: [http|https]://host[:port]/path */
 static int parse_url(const char *url, char *scheme, char *host, int host_cap,
@@ -156,8 +207,7 @@ static int https_request(struct https_ctx *c, const char *url,
 		return -1;
 	mbedtls_ssl_set_hostname(&c->ssl, host);
 
-	if (mbedtls_net_connect(&c->net, host, portstr,
-				MBEDTLS_NET_PROTO_TCP) != 0)
+	if (bounded_connect(&c->net, host, portstr) != 0)
 		return -2;
 
 	/* 非阻塞 + 读超时守卫: 4G 链路静默死亡时不能永久挂起 */

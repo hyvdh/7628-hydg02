@@ -23,7 +23,11 @@
 #define TRIGGER_TAG_MODE	0x02
 #define TRIGGER_TAG_VOLUME	0x03
 #define TRIGGER_TAG_ACTION_OLD	0x04	/* 旧歧义格式, 兼容保留 */
-#define TRIGGER_TAG_ACTION	0x40	/* 修订5: 动作 Tag (01重启/02出厂/03手动播报) */
+#define TRIGGER_TAG_ACTION	0x40	/* 修订5 动作 Tag (参数 dump 实测):
+					 * 01=重启 / 02=恢复出厂 / 03=手动播报
+					 * (原代码三值整体循环错位: 01播报02重启
+					 *  03出厂; 平台"重启"发 40 01 01 → 设备
+					 *  播报/出厂, 现场事故, 依注释+实测校准) */
 #define TRIGGER_TAG_COOLDOWN	0x42	/* 修订5: 冷却秒数 */
 #define TRIGGER_TAG_WIN_SECS	0x43
 #define TRIGGER_TAG_MAX_CNT	0x44
@@ -32,9 +36,9 @@
 #define TRIGGER_SUB_VOICE	0x01
 #define TRIGGER_SUB_LED		0x02
 
-#define TRIGGER_ACT_FIRE	0x01
-#define TRIGGER_ACT_REBOOT	0x02
-#define TRIGGER_ACT_RESET	0x03
+#define TRIGGER_ACT_REBOOT	0x01	/* 重启 */
+#define TRIGGER_ACT_RESET	0x02	/* 恢复出厂 */
+#define TRIGGER_ACT_FIRE	0x03	/* 手动播报 */
 
 #define TRIGGER_MODE_MAX	TRIGGER_RADAR
 #define TRIGGER_VOLUME_MAX	10

@@ -134,6 +134,29 @@ static void net_uplink_evaluate(void)
 		evbus_publish(net.evbus, EV_NET_UPLINK_CHANGED, &ev);
 }
 
+/* 数据路径半死恢复: 路由在但应用层连败 (热重启后模组 ECM 半活:
+ * DHCP/路由秒回, PDP 数据实际不通 — 路由态自愈拨号永不触发,
+ * 远程重启后注册延迟分钟级)。hangup+dial 完整重建 PDP。
+ * 30s 节流; 阻塞 AT ~6s, 仅无 MQTT 连接的失败态会调用 */
+void net_uplink_recover(void)
+{
+	struct net_link *l;
+	static uint64_t last_ms;
+
+	if (net.active_uplink == NET_LINK_NONE)
+		return;
+	if (sys_ms() - last_ms < 30000)
+		return;
+	last_ms = sys_ms();
+
+	l = &net.links[net.active_uplink];
+	if (!l->ops || !l->ops->enable)
+		return;
+	printf("net: data path dead, recover uplink (hangup+dial)\n");
+	l->ops->enable(0);		/* AT+QNETDEVCTL=0,1,0 断 PDP */
+	l->ops->enable(1);		/* 重新拨号 */
+}
+
 int net_uplink_online(void)
 {
 	int i;

@@ -291,6 +291,13 @@ int msg_crypto_downlink(const uint8_t *cipher, int cipher_len, const char *imei,
 		for (int di = 0; di < 10 && di < n; di++)
 			printf("%02x ", plain[di]);
 		printf("\n");
+		/* 参数区 [12..31]: 诊断动作 TLV (40/04 值) */
+		if (n > 12) {
+			printf("msgcrypto: dl params [12..%d]: ", n < 32 ? n : 32);
+			for (int di = 12; di < n && di < 32; di++)
+				printf("%02x ", plain[di]);
+			printf("\n");
+		}
 	}
 
 	/* 兼容: 平台可能未实现双向签名层 (修订5 3.5.1)

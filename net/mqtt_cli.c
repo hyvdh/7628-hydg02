@@ -20,6 +20,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <netdb.h>
+#include <sys/types.h>
+#include <sys/socket.h>
 
 #include <common/msg_crypto.h>
 
@@ -66,6 +69,53 @@ static void mqtt_tls_cleanup(struct mqtt *m)
 
 /* 启动连接: TCP(阻塞) + 初始化 TLS 上下文。
  * 返回 0=进入握手阶段, -1=失败(进入退避)。 */
+/* 有限建连: 半死链路 TCP connect 可无限挂起 (SYN 无响应 70s+),
+ * 掩盖重试机制 — 非阻塞 + 10s poll 上限 */
+static int bounded_connect(mbedtls_net_context *net, const char *host,
+			   const char *port)
+{
+	struct addrinfo hints, *res = NULL;
+	struct pollfd pfd;
+	int fd, rc, err;
+	socklen_t el;
+
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host, port, &hints, &res) != 0 || !res)
+		return -1;
+	fd = socket(res->ai_family, res->ai_socktype, 0);
+	if (fd < 0) {
+		freeaddrinfo(res);
+		return -1;
+	}
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+	rc = connect(fd, res->ai_addr, res->ai_addrlen);
+	freeaddrinfo(res);
+	if (rc != 0 && errno != EINPROGRESS) {
+		close(fd);
+		return -1;
+	}
+	if (rc != 0) {
+		memset(&pfd, 0, sizeof(pfd));
+		pfd.fd = fd;
+		pfd.events = POLLOUT;
+		if (poll(&pfd, 1, 10000) <= 0) {
+			close(fd);
+			return -1;
+		}
+		err = 0;
+		el = sizeof(err);
+		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 ||
+		    err != 0) {
+			close(fd);
+			return -1;
+		}
+	}
+	net->fd = fd;
+	return 0;
+}
+
 static int mqtt_tls_connect_real(struct mqtt *m)
 {
 	const char *pers = "hydg02-mqtt";
@@ -117,8 +167,7 @@ static int mqtt_tls_connect_real(struct mqtt *m)
 				 m->tls_hostname[0] ? m->tls_hostname
 						    : m->host);
 
-	if (mbedtls_net_connect(&SS.net, m->host, portstr,
-				MBEDTLS_NET_PROTO_TCP) != 0) {
+	if (bounded_connect(&SS.net, m->host, portstr) != 0) {
 		printf("mqtt: TCP connectionfailed %s:%s\n", m->host, portstr);
 		goto fail;
 	}
@@ -527,8 +576,7 @@ static int mqtt_connect_entry(struct mqtt *m)
 		mbedtls_net_init(&SS.net);
 		SS.inited = 1;
 		snprintf(portstr, sizeof(portstr), "%d", m->port ? m->port : 31611);
-		if (mbedtls_net_connect(&SS.net, m->host, portstr,
-					MBEDTLS_NET_PROTO_TCP) != 0) {
+		if (bounded_connect(&SS.net, m->host, portstr) != 0) {
 			printf("mqtt: TCP connectionfailed %s:%s\n", m->host, portstr);
 			return -1;
 		}

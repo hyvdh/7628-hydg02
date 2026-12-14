@@ -98,6 +98,7 @@ int net_register_link(int link_id, const struct net_link_ops *ops,
 /* Uplink scheduling: ensure the best available IP link is ONLINE.
  * Returns 0 on success, -1 if no uplink available. */
 int net_uplink_online(void);
+void net_uplink_recover(void);	/* 数据路径半死: hangup+dial 重建 */
 
 /* Get current uplink info */
 int net_uplink_id(void);
