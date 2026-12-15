@@ -14,5 +14,4 @@ void status_pump(void);
 void status_report_device(void);
 void status_report_location(void);
 void status_report_network(void);
-void status_report_power(void);
 #endif

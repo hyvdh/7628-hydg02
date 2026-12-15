@@ -25,6 +25,7 @@
 #include <subsystems/console.h>
 #include <subsystems/intercom.h>
 #include <subsystems/wg.h>
+#include <subsystems/collect.h>
 #include <sal/initcall.h>
 
 #include <stdio.h>
@@ -437,6 +438,10 @@ static void handle_cmd(const uint8_t *p, int len)
 		}
 		break;
 
+	case 0x14:
+		collect_handle_cmd(seq, op, p + 13, param_len);
+		break;
+
 	case 0x13:	/* V3.1.6 6.15 WireGuard 临时内网访问 */
 		wg_handle_cmd(seq, op, p + 13, param_len);
 		break;
@@ -465,7 +470,7 @@ static void handle_cmd(const uint8_t *p, int len)
 			 * 0x10 设备状态                  → 0x91 */
 			caps[0] = 0x5F;	/* 0x01,0x02,0x03,0x04,0x05,0x07 */
 			caps[1] = 0xB9;	/* 0x09对讲 + 0x0C,0x0D,0x0E,0x10 (0x06算法包不支持) */
-			caps[2] = 0x04;	/* 0x13 WireGuard */
+			caps[2] = 0x0C;	/* 0x13 WireGuard + 0x14 定时采集 */
 			/* 0x09对讲 0x0A人车 0x0B火情 0x11缓存 0x12确认: 不支持 */
 			tlv_writer_init(&w, tlv_buf, sizeof(tlv_buf));
 			tlv_add(&w, 0x25, caps, sizeof(caps));

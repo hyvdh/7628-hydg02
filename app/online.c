@@ -17,6 +17,8 @@
 #include <app/proto.h>
 #include <subsystems/intercom.h>
 #include <subsystems/wg.h>
+#include <subsystems/solar.h>
+#include <subsystems/collect.h>
 #include <net/mqtt.h>
 #include <net/https.h>
 #include <net/net.h>
@@ -236,6 +238,12 @@ void online_registered(const char *cid)
 
 	/* V3.1.6 6.15: 注册成功后主动上报 WireGuard 公钥 (83/08) */
 	wg_on_registered();
+
+	/* 6.14.5: 注册成功后太阳能电源数据首报 (83/05 Tag73=01) */
+	solar_report_first();
+
+	/* 6.16.3: 重注册后定时采集最新结果补报 (每任务一条) */
+	collect_report_backlog();
 
 	/* 4.4: 订阅业务 Topic */
 	{

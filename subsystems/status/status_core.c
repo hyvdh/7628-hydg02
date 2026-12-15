@@ -1,7 +1,6 @@
 #include <subsystems/status.h>
 #include <subsystems/gps.h>
 #include <subsystems/trigger.h>
-#include <subsystems/solar.h>
 #include <subsystems/net_info.h>
 #include <subsystems/n32_led.h>
 #include <subsystems/clk_sync.h>
@@ -18,7 +17,7 @@
 #include <time.h>
 #include <arpa/inet.h>
 
-static uint64_t next_device_ms, next_loc_ms, next_net_ms, next_power_ms;
+static uint64_t next_device_ms, next_loc_ms, next_net_ms;
 
 /* QoS 变体: 通知类=QoS0, 重要上报 (电源告警等 3.3.1)=QoS1;
  * seq_out 回填本次序列号 (确认跟踪用), 可 NULL */
@@ -202,30 +201,6 @@ void status_report_network(void)
     printf("status: network report\n");
 }
 
-void status_report_power(void)
-{
-    struct solar_data sd;
-    uint8_t tlv[32];
-    struct tlv_writer w;
-
-    if (solar_get_data(&sd) != 0) {
-        printf("status: sourcenum canuse\n");
-        return;
-    }
-    tlv_writer_init(&w, tlv, sizeof(tlv));
-    {
-        uint8_t vb[8];
-
-        vb[0] = sd.battery_mv >> 8; vb[1] = sd.battery_mv;
-        vb[2] = sd.charge_ma >> 8; vb[3] = sd.charge_ma;
-        vb[4] = sd.load_ma >> 8; vb[5] = sd.load_ma;
-        vb[6] = sd.load_on; vb[7] = 0;
-        tlv_add(&w, 0x22, vb, 8);
-    }
-    tlv_add_u8(&w, 0x2C, solar_get_alarm_state());
-    status_report(ST_TYPE_POWER, tlv, w.len);
-    printf("status: source report\n");
-}
 
 /* VPN (WireGuard) 状态上报: Tag 0x50
  * 0x00 = VPN 关闭/未配置
@@ -250,15 +225,11 @@ void status_pump(void)
         next_net_ms = now + 300000;
         status_report_network();
     }
-    if (now >= next_power_ms) {
-        next_power_ms = now + 300000;
-        status_report_power();
-    }
 }
 
 static int status_sysinit(void)
 {
-    next_device_ms = next_loc_ms = next_net_ms = next_power_ms = 0;
+    next_device_ms = next_loc_ms = next_net_ms = 0;
     return 0;
 }
 initcall_app(status_sysinit);
