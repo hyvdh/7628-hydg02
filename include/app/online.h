@@ -6,7 +6,9 @@
  *   → 0x81 注册 → 0x01 回复 → 保存 CID → 订阅 msg/upgrade
  *   → 发布 will 在线 (3.4) → 业务就绪
  *
- * 失败处理 (4.5): 30s 退避, 连续 5 次 60s, 连续 10 次 300s
+ * 失败处理: HTTPS/候选失败 8s/30s/60s/300s 阶梯;
+ * AUTH 无回复 (60s 重发一次后) / 被拒 → 300s±15% 退让,
+ * 10 次后 600s±15% 恒定, 注册成功重置 (2026-12-16 约定)
  */
 #ifndef APP_ONLINE_H
 #define APP_ONLINE_H
@@ -38,5 +40,8 @@ void online_pump(void);
 
 /* MQTT 收到报文的分发入口 (proto.c 的 mqtt 回调最终进这里) */
 void online_on_mqtt_msg(const char *topic, const uint8_t *payload, int len);
+
+/* 注册被拒 (0x01 code!=00): proto.c 调用 → 立即退让重走流程 */
+void online_register_rejected(void);
 
 #endif /* APP_ONLINE_H */

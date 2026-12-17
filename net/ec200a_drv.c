@@ -11,6 +11,7 @@
 #include <sal/initcall.h>
 #include <pal/config.h>
 #include <pal/sysio.h>
+#include <subsystems/fault.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -80,6 +81,23 @@ static void at_close(void)
 	}
 }
 
+/* 故障埋点 (6.17): AT 通道连续无响应 = 模组级故障
+ * (无信号时 AT 仍应答; 区别于网络问题)。10 次连续失败 (约 5min) */
+static void at_fail_track(int ok)
+{
+	static int fails;
+
+	if (ok == 0) {
+		fails = 0;
+		fault_clear(FAULT_4G);
+		return;
+	}
+	if (++fails >= 10) {
+		fault_set(FAULT_4G);
+		fails = 10;
+	}
+}
+
 static int at_cmd(const char *cmd, char *resp, int resp_cap, int timeout_ms)
 {
 	char buf[256];
@@ -94,8 +112,10 @@ static int at_cmd(const char *cmd, char *resp, int resp_cap, int timeout_ms)
 
 	/* send */
 	n = snprintf(buf, sizeof(buf), "%s\r\n", cmd);
-	if (write(ec200a.fd, buf, n) != n)
+	if (write(ec200a.fd, buf, n) != n) {
+		at_fail_track(-1);
 		return -1;
+	}
 
 	/* receive until OK/ERROR or timeout */
 	pfd.fd = ec200a.fd;
@@ -115,12 +135,17 @@ static int at_cmd(const char *cmd, char *resp, int resp_cap, int timeout_ms)
 			break;
 		total += n;
 		resp[total] = '\0';
-		if (strstr(resp, "OK"))
+		if (strstr(resp, "OK")) {
+			at_fail_track(0);
 			return 0;
-		if (strstr(resp, "ERROR"))
+		}
+		if (strstr(resp, "ERROR")) {
+			at_fail_track(-1);
 			return -1;
+		}
 	}
 	resp[total] = '\0';
+	at_fail_track(total > 0 ? 0 : -1);
 	return total > 0 ? 0 : -1;
 }
 

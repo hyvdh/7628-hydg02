@@ -174,6 +174,8 @@ static void handle_reg_reply(const uint8_t *p, int len)
 	code = p[9];
 	if (code != 0x00) {
 		printf("proto: registerfailed code=%02x\n", code);
+		/* 4.3: 拒绝 → 退让 (300s/600s 阶梯) 重走完整流程 */
+		online_register_rejected();
 		return;
 	}
 

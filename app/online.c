@@ -19,6 +19,7 @@
 #include <subsystems/wg.h>
 #include <subsystems/solar.h>
 #include <subsystems/collect.h>
+#include <subsystems/fault.h>
 #include <net/mqtt.h>
 #include <net/https.h>
 #include <net/net.h>
@@ -45,6 +46,12 @@ static int cand_fail_streak;
 static uint64_t cand_wait_start_ms;
 static char g_cid[32];			/* 平台分配的业务标识 */
 static uint64_t backoff_until_ms;
+
+/* AUTH 退让阶梯 (云端无回复/注册被拒): 300s ±15% 起,
+ * 10 次后 600s ±15% 恒定, 成功清零。A: 60s 单次快重发覆盖
+ * 回复丢失; B: 抖动防故障恢复期同步洪峰 */
+static int auth_fail_count;
+static int auth_resend_done;
 static uint64_t auth_sent_ms;		/* 0x81 发出时刻 (重发计时) */
 static int fail_count;
 static uint64_t last_progress_ms;	/* 状态打印节流 */
@@ -202,6 +209,7 @@ static void on_mqtt_connected(void *ctx)
 
 		mqtt_publish(&M, topic, msg, len, 1, 0);
 		auth_sent_ms = sys_ms();
+		auth_resend_done = 0;	/* 新一轮 0x81: 重发窗口重新可用 */
 		printf("online: 0x81 sent (IMEI=%s)\n", imei);
 	}
 }
@@ -227,12 +235,37 @@ static void on_mqtt_msg(void *ctx, const char *topic,
 }
 
 /* proto.c 解析到 0x01 成功时调用 */
+/* AUTH 失败退让: 干净断开 (无遗嘱) + 抖动退避 + 完整流程重启 */
+static void auth_fail_enter(const char *reason)
+{
+	uint32_t base = auth_fail_count >= 10 ? 600000u : 300000u;
+	/* ±15% 抖动: 300s→255~345s, 600s→510~690s */
+	uint32_t delay = base * (85u + (uint32_t)(rand() % 31)) / 100u;
+
+	auth_fail_count++;
+	mqtt_disconnect(&M);
+	M.host[0] = 0;		/* 阻止 MQTT 层退让期自重连空转 */
+	st = ONLINE_BACKOFF;
+	backoff_until_ms = sys_ms() + delay;
+	printf("online: authfail(%s) backoff %us (n=%d)\n",
+	       reason, delay / 1000, auth_fail_count);
+}
+
+/* proto.c: 注册被拒 (0x01 code!=00) → 立即退让 */
+void online_register_rejected(void)
+{
+	if (st == ONLINE_AUTH_WAIT)
+		auth_fail_enter("rejected");
+}
+
 void online_registered(const char *cid)
 {
 	strncpy(g_cid, cid, sizeof(g_cid) - 1);
 	g_cid[sizeof(g_cid) - 1] = '\0';
 	st = ONLINE_ONLINE;
 	fail_count = 0;
+	auth_fail_count = 0;
+	auth_resend_done = 0;
 
 	printf("online: registerOK CID=%s\n", g_cid);
 
@@ -244,6 +277,9 @@ void online_registered(const char *cid)
 
 	/* 6.16.3: 重注册后定时采集最新结果补报 (每任务一条) */
 	collect_report_backlog();
+
+	/* 6.17.4: 重注册后故障段补发 + 快照对账 */
+	fault_report_online();
 
 	/* 4.4: 订阅业务 Topic */
 	{
@@ -469,29 +505,38 @@ mqtt_config:
 
 	case ONLINE_AUTH_WAIT:
 		/* 等待 0x01 (proto.c 解析后调 online_registered)。
-		 * 60s 无回复重发 0x81 (QoS1 PUBACK 不代表平台
-		 * 真的下了回复, 回复可能丢失) */
+		 * A: 60s 无回复先原连接重发一次 0x81 (覆盖 QoS1
+		 * PUBACK 但回复丢失); 仍无回复 → auth_fail_enter
+		 * (300s/600s 抖动退让, 干净断开重走全流程) */
 		if (now - last_progress_ms > 10000) {
 			last_progress_ms = now;
 			printf("online: waiting forregisterreply 0x01...\n");
 		}
 		if (now - auth_sent_ms > 60000) {
-			printf("online: registerreplytimeout, resend 0x81\n");
-			auth_sent_ms = now;
-			{
-				char topic[64];
-				uint8_t msg[128];
-				int len;
-				const char *imei =
-					conf_get("imei", "000000000000001");
+			if (!auth_resend_done) {
+				printf("online: registerreplytimeout, resend 0x81\n");
+				auth_resend_done = 1;
+				auth_sent_ms = now;
+				{
+					char topic[64];
+					uint8_t msg[128];
+					int len;
+					const char *imei =
+						conf_get("imei",
+							 "000000000000001");
 
-				len = build_reg_msg(msg, sizeof(msg));
-				if (len > 0) {
-					snprintf(topic, sizeof(topic),
-						 "raw/v1/resp/auth/%s", imei);
-					mqtt_publish(&M, topic, msg, len,
-						     1, 0);
+					len = build_reg_msg(msg, sizeof(msg));
+					if (len > 0) {
+						snprintf(topic, sizeof(topic),
+							 "raw/v1/resp/auth/%s",
+							 imei);
+						mqtt_publish(&M, topic, msg,
+							     len, 1, 0);
+					}
 				}
+			} else {
+				/* 重发后仍无回复: 云端无应答 → 退让 */
+				auth_fail_enter("noreply");
 			}
 		}
 		break;
@@ -568,7 +613,8 @@ const char *online_state_name(enum online_state s)
 
 static int online_sysinit(void)
 {
-	/* 仅注册, 不主动启动 (pump 驱动状态机) */
+	/* 抖动随机源播种 (auth 退让 ±15%) */
+	srand((unsigned)sys_ms());
 	return 0;
 }
 initcall_app(online_sysinit);

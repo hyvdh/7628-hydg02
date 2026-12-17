@@ -151,11 +151,12 @@ static void dispatch_frame(void)
 	if (!(rx_dir & 0x80))
 		return;
 
-	if (tx_active && evt == tx_evt && rx_seq == tx_seq) {
+	if (tx_active && evt == tx_evt && rx_seq == tx_seq)
 		tx_active = 0;
-		if (evt == N32_EVT_PING)
-			last_pong_ms = sys_ms();
-	}
+	/* 链路活性: 任何合法 N32 帧 (PONG/雷达事件/LED ACK) 都证明
+	 * 其存活 — 只认 PING 会在连排语音序列抑制 PING 期间 (>60s)
+	 * 产生理论误报; CRC 校验已过, 噪声误刷概率 2^-16 可忽略 */
+	last_pong_ms = sys_ms();
 
 	for (i = 0; i < evt_count; i++) {
 		if (evts[i].evt_id == evt) {

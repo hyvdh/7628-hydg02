@@ -1,4 +1,5 @@
 #include <subsystems/audio.h>
+#include <subsystems/fault.h>
 #include <subsystems/trigger.h>
 #include <pal/sysio.h>
 #include <common/tlv.h>
@@ -584,8 +585,11 @@ static int line_flush(struct pcm *pcm)
 {
 	if (out_fill <= 0)
 		return 0;
-	if (pcm_writei(pcm, out_line, out_fill) < 0)
+	if (pcm_writei(pcm, out_line, out_fill) < 0) {
+		fault_set(FAULT_AOUT);	/* 播放写失败 (6.17) */
 		return -1;
+	}
+	fault_clear(FAULT_AOUT);
 	out_fill = 0;
 	return 0;
 }
@@ -1142,6 +1146,7 @@ static int audio_sysinit(void)
 		       pcm_get_error(persistent_pcm));
 		pcm_close(persistent_pcm);
 		persistent_pcm = NULL;
+		fault_set(FAULT_AOUT);	/* codec/播放设备不可用 (6.17) */
 	}
 	return 0;
 }
@@ -1189,8 +1194,10 @@ int audio_intercom_write(const int16_t *mono, int frames)
 		if (w < 0) {
 			printf("audio: intercom writei fail: %s\n",
 			       pcm_get_error(persistent_pcm));
+			fault_set(FAULT_AOUT);	/* 播放写失败 (6.17) */
 			return -1;
 		}
+		fault_clear(FAULT_AOUT);
 		done += n;
 	}
 	return done;

@@ -8,6 +8,7 @@
 #include "intercom_priv.h"
 #include "rtp.h"
 #include <subsystems/audio.h>
+#include <subsystems/fault.h>
 #include <pal/sysio.h>
 #include <stdio.h>
 #include <errno.h>
@@ -435,6 +436,7 @@ void *cap_thread_fn(void *arg)
 	if (!pcm_is_ready(cap)) {
 		printf("intercom: cap pcm open failed: %s\n",
 		       pcm_get_error(cap));
+		fault_set(FAULT_AIN);	/* 采集设备不可用 (6.17) */
 		if (!S.finish_state) {
 			S.finish_state = IC_ST_BROKEN;
 			S.finish_reason = IC_RSN_LINK_LOST;
@@ -473,8 +475,10 @@ void *cap_thread_fn(void *arg)
 		if (n <= 0) {
 			printf("intercom: readi fail: %s\n",
 			       pcm_get_error(cap));
+			fault_set(FAULT_AIN);	/* 采集读失败 (6.17) */
 			break;
 		}
+		fault_clear(FAULT_AIN);
 		/* stereo → mono downmix
 		 * 声学回声抑制 (AES): 下行有声音期间 mic 置零
 		 * (能量检测触发, 静音帧不抑制 → 全双工);

@@ -13,6 +13,7 @@
 #include <pal/sysio.h>
 #include <sal/initcall.h>
 
+#include <subsystems/fault.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -250,8 +251,10 @@ static void gps_pump(void)
 	struct pollfd pfd;
 	int n, i, total;
 
-	if (gps_fd < 0)
+	if (gps_fd < 0) {
+		fault_set(FAULT_GPS);	/* 串口打开失败 (6.17) */
 		return;
+	}
 
 	total = 0;
 	while (total < GPS_READ_MAX) {
@@ -263,6 +266,8 @@ static void gps_pump(void)
 		if (n <= 0)
 			break;
 		total += n;
+		/* 故障埋点 (6.17): NMEA 字节到达 = 模块在工作 */
+		fault_clear(FAULT_GPS);
 
 		for (i = 0; i < n; i++) {
 			char c = buf[i];
@@ -288,6 +293,19 @@ static void gps_pump(void)
 				line_len = 0;	/* 超长行丢弃 */
 			}
 		}
+	}
+
+	/* 故障埋点 (6.17): 120s 无任何串口数据 = 模块故障 */
+	{
+		static uint64_t last_any_ms;
+		uint64_t now = sys_ms();
+
+		if (total > 0)
+			last_any_ms = now;
+		else if (!last_any_ms)
+			last_any_ms = now;
+		else if (now - last_any_ms > 120000)
+			fault_set(FAULT_GPS);
 	}
 }
 
