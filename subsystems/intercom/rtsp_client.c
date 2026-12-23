@@ -118,10 +118,24 @@ int rtsp_connect(struct rtsp_conn *c, const char *host, int port,
 
 	{
 		int one = 1;
+		int sz = 256 * 1024;	/* 吸收 4G 上行突发, 减少应用阻塞 */
 
 		setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
 	}
 	return 0;
+}
+
+/* 推流方向切换非阻塞: 采集线程 send 永不阻塞 (配 TX 队列),
+ * 网络抖动不再卡住麦克风采集 */
+void rtsp_set_nonblock(struct rtsp_conn *c)
+{
+	if (c->fd >= 0) {
+		int flags = fcntl(c->fd, F_GETFL, 0);
+
+		if (flags >= 0)
+			fcntl(c->fd, F_SETFL, flags | O_NONBLOCK);
+	}
 }
 
 /* === 读响应: 直到 \r\n\r\n (+可选 body) === */

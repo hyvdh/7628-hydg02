@@ -10,10 +10,12 @@
 #include <subsystems/audio.h>
 #include <subsystems/fault.h>
 #include <pal/sysio.h>
+#include <pal/config.h>
 #include <stdio.h>
 #include <errno.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <tinyalsa/pcm.h>
 
 /* === SDP 音频 track control URL 提取 === */
@@ -96,6 +98,9 @@ void *net_thread_fn(void *arg)
 	int port;
 	char resp[1024];
 	char track_url[256];
+	/* AES 开关 (intercom_aes, 默认开): 浏览器端自带 AEC 的
+	 * 全双工联调场景可关; 关闭 = 不刷新 last_play_ms → 不抑制 */
+	const int aes_en = conf_get_bool("intercom_aes", 1);
 
 	(void)arg;
 
@@ -182,6 +187,8 @@ void *net_thread_fn(void *arg)
 		printf("intercom: RECORD failed\n");
 		goto est_fail;
 	}
+	/* 推流 send 切非阻塞: 网络抖动不阻塞采集线程 (TX 队列吸收) */
+	rtsp_set_nonblock(&S.push_c);
 
 	S.dec = opus_decoder_create(IC_OPUS_RATE, IC_OPUS_CH, NULL);
 	if (!S.dec)
@@ -208,15 +215,17 @@ void *net_thread_fn(void *arg)
 		int rx_e_n = 0;
 		uint64_t last_stat = sys_ms();
 
-		/* 延迟守护: 写透式架构下浏览器声卡 48k 与本机 DAC
-		 * 48k 的 ±ppm 时钟差积压在 ZLM (TCP 背压) → 端到端
-		 * 延迟随会话增长. lag = 墙钟流逝 - RTP ts 流逝
-		 * (相对首包锚定); 超标时丢静音帧加速读 TCP →
-		 * ZLM 积压排空 → lag 收敛 (NetEQ accelerate 思想) */
+		/* 延迟守护: 总积压 = socket 未读 + ALSA 已写未播.
+		 * socket 积压 (FIONREAD 实测) 是关键 — ZLM 建连/网络
+		 * 突发灌入时, 阻塞式 pcm_writei 卡住读循环 → 未读字节
+		 * 在内核堆积 → TCP 流控压慢发送端 → 延迟持续增长
+		 * (实测 Recv-Q 积到 52KB ≈ 17s); 超标丢帧让读循环
+		 * 全速排空 socket. ts-lag 已弃用 (发送端时戳漂移) */
 		int lag_init = 0;
-		uint32_t ts_anchor = 0;
-		uint64_t wall_anchor = 0;
+		uint64_t play_anchor_ms = 0;
+		long long play_frames = 0;	/* 已写帧数 (48k) */
 		int32_t lag_ema = 0;
+		int32_t bp20_ema = 0;		/* 包均字节的 EMA */
 		int32_t drop_budget_ms = 0;
 		int was_drop_speech = 0;
 		long long drop_total_ms = 0;
@@ -318,19 +327,50 @@ void *net_thread_fn(void *arg)
 					 * 紧急 (lag>600ms) 才裁语音帧;
 					 * 语音裁剪首帧写 5ms 淡出前缀,
 					 * 恢复帧首 5ms 淡入 (防咔哒) === */
+					/* === 总积压 = socket未读 + ALSA未播
+					 * (墙钟, 免疫发送端时戳漂移);
+					 * 大突发 (>1s) 直通响应不磨 EMA === */
 					if (!lag_init) {
-						ts_anchor = rh.ts;
-						wall_anchor = sys_ms();
+						play_anchor_ms = sys_ms();
+						play_frames = 0;
 						lag_init = 1;
 					}
+					bp20_ema += (len - bp20_ema) / 8;
 					{
-						int32_t lag =
+						int32_t backlog =
+							(int32_t)(play_frames / 48) -
 							(int32_t)(sys_ms() -
-								  wall_anchor) -
-							(int32_t)(rh.ts -
-								  ts_anchor) / 48;
+								  play_anchor_ms);
+						int32_t sock = 0;
+						int pending = 0;
 
-						lag_ema += (lag - lag_ema) / 8;
+						if (bp20_ema > 10 &&
+						    ioctl(S.pull_c.fd, FIONREAD,
+							  &pending) == 0 &&
+						    pending > 0)
+							sock = (int32_t)(
+								(long long)pending *
+								20 / bp20_ema);
+						if (backlog < 0)
+							backlog = 0;
+						{
+							int32_t total =
+								sock + backlog;
+
+							if (total > 1000 &&
+							    total > lag_ema)
+								lag_ema = total;
+							else
+								lag_ema +=
+									(total - lag_ema) / 8;
+						}
+					}
+					/* 深度饥饿 (发送端断流/极慢):
+					 * 重锚统计, 防负值无意义膨胀 */
+					if (lag_ema < -3000) {
+						play_anchor_ms = sys_ms();
+						play_frames = 0;
+						lag_ema = 0;
 					}
 					if (lag_ema > 250 &&
 					    drop_budget_ms < lag_ema - 150)
@@ -352,6 +392,7 @@ void *net_thread_fn(void *arg)
 									(fn - fi) / fn);
 							audio_intercom_write(fade,
 									     fn);
+							play_frames += fn;
 							was_drop_speech = 1;
 						}
 						drop_budget_ms -= n / 48;
@@ -369,11 +410,30 @@ void *net_thread_fn(void *arg)
 									fi / fn);
 							was_drop_speech = 0;
 						}
-						if (speech)
-							S.last_play_ms =
-								sys_ms();
+						/* === AES 触发判定 (回声抑制):
+						 * 阈值 8000 + 连续 5 帧持续确认 —
+						 * 下行低电平底噪 (rms2 500~5000,
+						 * 如电脑侧开麦采集的房间噪声)
+						 * 不再误触发闭麦; 延迟守护的
+						 * speech 判定 (500) 不受影响 === */
+						if (aes_en) {
+							int64_t avg =
+								sc > 0 ?
+								sq / sc : 0;
+
+							if (avg > 8000) {
+								if (S.aes_cnt < 5)
+									S.aes_cnt++;
+								if (S.aes_cnt >= 5)
+									S.last_play_ms =
+										sys_ms();
+							} else {
+								S.aes_cnt = 0;
+							}
+						}
 						audio_intercom_write(dec_pcm,
 								     n);
+						play_frames += n;
 					}
 					rx_dec += n;
 					S.last_rx_ms = sys_ms();
@@ -425,12 +485,25 @@ void *cap_thread_fn(void *arg)
 	};
 	struct pcm *cap;
 	static int16_t read_buf[IC_CAP_PERIOD * 2];	/* stereo */
-	static int16_t mono_acc[IC_FRAME * 3];		/* 编码累积 */
+	static int16_t mono_acc[IC_FRAME * 50];		/* 编码累积 1s */
 	int acc_fill = 0;
 	uint8_t opus_pkt[400];
 	uint8_t rtp_pkt[420];
+	/* === TX 队列: 网络 (4G 上行抖动) 与麦克风采集解耦 ===
+	 * 入队永不阻塞; 满丢最旧 (过期音频对实时语音无价值);
+	 * 每次采集迭代 (20ms) flush 重试 */
+	struct txq_slot {
+		int len;
+		uint8_t b[2048];		/* $+ch+len+RTP 帧 */
+	};
+	static struct txq_slot txq[TXQ_CAP];
+	static int txq_rd, txq_cnt;
+	static long long txq_drops;
 
 	(void)arg;
+	txq_rd = 0;
+	txq_cnt = 0;
+	txq_drops = 0;
 
 	cap = pcm_open(0, 0, PCM_IN, &cfg);
 	if (!pcm_is_ready(cap)) {
@@ -469,8 +542,34 @@ void *cap_thread_fn(void *arg)
 		uint64_t last_cap_stat = 0;
 
 		while (S.threads_run) {
-		int n = pcm_readi(cap, read_buf, IC_CAP_PERIOD);
+		int n;
 		int i;
+
+		/* TX 队列 flush (非阻塞 send, EAGAIN 留待下轮 20ms 重试) */
+		while (txq_cnt > 0 && S.threads_run) {
+			struct txq_slot *s = &txq[txq_rd];
+			ssize_t w = send(S.push_c.fd, s->b, (size_t)s->len,
+					 MSG_NOSIGNAL);
+
+			if (w == s->len) {
+				txq_rd = (txq_rd + 1) % TXQ_CAP;
+				txq_cnt--;
+				continue;
+			}
+			if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				break;		/* 发送缓冲满: 下轮再试 */
+			if (w < 0 && errno == EINTR)
+				continue;
+			printf("intercom: push write failed (TX %lldpkts %lldB)\n",
+			       tx_pkts, tx_bytes);
+			if (!S.finish_state) {
+				S.finish_state = IC_ST_BROKEN;
+				S.finish_reason = IC_RSN_LINK_LOST;
+			}
+			goto cap_out;
+		}
+
+		n = pcm_readi(cap, read_buf, IC_CAP_PERIOD);
 
 		if (n <= 0) {
 			printf("intercom: readi fail: %s\n",
@@ -480,10 +579,11 @@ void *cap_thread_fn(void *arg)
 		}
 		fault_clear(FAULT_AIN);
 		/* stereo → mono downmix
-		 * 声学回声抑制 (AES): 下行有声音期间 mic 置零
-		 * (能量检测触发, 静音帧不抑制 → 全双工);
+		 * 声学回声抑制 (AES): 下行真实语音 (阈值 8000, 连续 5 帧
+		 * 确认) 播放期间 mic 置零 — 底噪不触发;
 		 * 停止后 800ms 尾音窗口静音 + 400ms 渐变恢复
-		 * — 覆盖混响并切断回声循环 */
+		 * — 覆盖混响并切断回声循环;
+		 * conf intercom_aes=0 可整体关闭 (浏览器端 AEC 场景) */
 		{
 			static int was_suppressed;
 			int suppressed = 0;
@@ -571,24 +671,35 @@ void *cap_thread_fn(void *arg)
 				break;
 			tx_pkts++;
 			tx_bytes += rlen;
-			if (rtsp_write_rtp(&S.push_c, rtp_pkt, rlen) != 0) {
-				printf("intercom: push write failed (TX %lldpkts %lldB)\n",
-				       tx_pkts, tx_bytes);
-				if (!S.finish_state) {
-					S.finish_state = IC_ST_BROKEN;
-					S.finish_reason = IC_RSN_LINK_LOST;
+			/* 入队 (非阻塞): 满 → 丢最旧, 保新鲜音频 */
+			{
+				struct txq_slot *s =
+					&txq[(txq_rd + txq_cnt) % TXQ_CAP];
+
+				if (txq_cnt >= TXQ_CAP) {
+					txq_rd = (txq_rd + 1) % TXQ_CAP;
+					txq_cnt--;
+					txq_drops++;
 				}
-				goto cap_out;
+				s = &txq[(txq_rd + txq_cnt) % TXQ_CAP];
+				s->b[0] = '$';
+				s->b[1] = 0;
+				s->b[2] = (uint8_t)(rlen >> 8);
+				s->b[3] = (uint8_t)rlen;
+				memcpy(s->b + 4, rtp_pkt, (size_t)rlen);
+				s->len = rlen + 4;
+				txq_cnt++;
 			}
 			memmove(mono_acc, mono_acc + IC_FRAME,
 				(acc_fill - IC_FRAME) * sizeof(int16_t));
 			acc_fill -= IC_FRAME;
 		}
 		if (sys_ms() - last_cap_stat > 5000) {
-			printf("intercom: CAP raw=%lld push=%lld sup=%d/%d\n",
+			printf("intercom: CAP raw=%lld push=%lld sup=%d/%d q=%d qdrop=%lld\n",
 			       cap_raw_n ? cap_raw_sq / cap_raw_n : -1,
 			       cap_push_n ? cap_push_sq / cap_push_n : -1,
-			       sup_frames, cap_raw_n / 128);
+			       sup_frames, cap_raw_n / 128,
+			       txq_cnt, txq_drops);
 			cap_raw_sq = cap_push_sq = 0;
 			cap_raw_n = cap_push_n = sup_frames = 0;
 			last_cap_stat = sys_ms();

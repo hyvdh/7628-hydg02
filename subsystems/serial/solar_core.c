@@ -288,22 +288,31 @@ static void add_s16(struct tlv_writer *w, uint8_t tag, int16_t v)
 	add_be16(w, tag, (uint16_t)v);
 }
 
-/* 公共字段: 6B/6C + 数据体 (70/71/72/74/75/76/16 + 有效测量项) */
-static void build_data_tlv(struct tlv_writer *w, uint8_t proj)
+/* 公共字段: 6B/6C + [上报: 73/7D] + 数据体 (70/71/72/74/75/76/16 + 有效测量项)
+ * is_report=1: 83/05 主动上报 — 按 6.14.5 示例顺序在 6C 后携带 73 原因 +
+ *   7D 事件时间, 74 置 bit0+bit2 (采集+事件时间有效);
+ * is_report=0: 82 查询应答 — 无 73/7D, 74 仅 bit0 (6.14.3 示例);
+ * 测量项按 Tag 升序 80..96 (8E/8F 位于 8D 与 90 之间) */
+static void build_data_tlv(struct tlv_writer *w, uint8_t proj, int is_report,
+			   uint8_t reason)
 {
-	uint8_t tm[8] = {0};
 	uint64_t caps = solar_caps();
 
 	tlv_add(w, 0x6B, "1.0", 3);
 	tlv_add_u8(w, 0x6C, proj);
+	if (is_report) {
+		tlv_add_u8(w, 0x73, reason);
+		add_be64(w, 0x7D, snap.collect_ms);
+	}
 	tlv_add_u8(w, 0x70, snap.comm);
 	add_be64(w, 0x71, caps);
 	add_be64(w, 0x72, snap.valid & caps);	/* 有效 ⊆ 能力 */
-	tlv_add_u8(w, 0x74, (uint8_t)(snap.clock_valid ? 0x01 : 0x00));
+	tlv_add_u8(w, 0x74, (uint8_t)(snap.clock_valid ?
+				       (is_report ? 0x05 : 0x01) : 0x00));
 	tlv_add(w, 0x75, "00000000", 8);	/* 统计日期未确认 */
 	tlv_add_u8(w, 0x76, snap.ident_done ? 0x01 : 0x00);
 	add_be64(w, 0x16, snap.collect_ms);
-	/* 测量项 (按有效位) */
+	/* 测量项 (按有效位, Tag 升序) */
 	if (snap.valid & (1ULL << 0)) add_be16(w, 0x80, snap.bat_v);
 	if (snap.valid & (1ULL << 1)) tlv_add_u8(w, 0x81, snap.soc);
 	if (snap.valid & (1ULL << 3)) add_be16(w, 0x83, snap.pv_v);
@@ -317,14 +326,13 @@ static void build_data_tlv(struct tlv_writer *w, uint8_t proj)
 	if (snap.valid & (1ULL << 11)) tlv_add_u8(w, 0x8B, snap.chg_stage);
 	if (snap.valid & (1ULL << 12)) add_be64(w, 0x8C, snap.day_load_wh);
 	if (snap.valid & (1ULL << 13)) add_be64(w, 0x8D, snap.total_load_wh);
+	if (snap.valid & (1ULL << 14)) add_be16(w, 0x8E, snap.day_vmax);
+	if (snap.valid & (1ULL << 15)) add_be16(w, 0x8F, snap.day_vmin);
 	if (snap.valid & (1ULL << 16)) add_be32(w, 0x90, (uint32_t)snap.bat_a);
 	if (snap.valid & (1ULL << 17)) add_be32(w, 0x91, snap.pv_w);
 	if (snap.valid & (1ULL << 18)) add_be32(w, 0x92, snap.chg_w);
 	if (snap.valid & (1ULL << 19)) add_be64(w, 0x95, snap.day_gen_wh);
 	if (snap.valid & (1ULL << 20)) add_be64(w, 0x96, snap.total_gen_wh);
-	if (snap.valid & (1ULL << 14)) add_be16(w, 0x8E, snap.day_vmax);
-	if (snap.valid & (1ULL << 15)) add_be16(w, 0x8F, snap.day_vmin);
-	(void)tm;
 }
 
 /* ===== 上报: reason 73 (00周期/01首报) + 7D 快照时间 ===== */
@@ -338,9 +346,7 @@ static void solar_report(int first)
 	if (!snap.ident_done && !first)
 		return;
 	tlv_writer_init(&w, tlv, sizeof(tlv));
-	tlv_add_u8(&w, 0x73, first ? 0x01 : 0x00);
-	add_be64(&w, 0x7D, snap.collect_ms);
-	build_data_tlv(&w, 0x02);
+	build_data_tlv(&w, 0x02, 1, first ? 0x01 : 0x00);
 
 	if (first) {
 		/* 3.3.1: QoS1 + 确认跟踪 + 在线重传 2 次 (5s/15s) */
@@ -670,7 +676,7 @@ void solar_handle_cmd(uint64_t seq, uint8_t op,
 		} else if (v6c[0] == 0x02) {
 			/* 电源数据快照 (build_data_tlv 内含 6B/6C,
 			 * 重复添加曾致 6B 双现 — 协议同 Tag 仅一次) */
-			build_data_tlv(&w, 0x02);
+			build_data_tlv(&w, 0x02, 0, 0);
 			proto_send_ack(seq, 0x0E, 0x01, 0x00, tlv, w.len);
 		} else {
 			proto_send_ack(seq, 0x0E, 0x01, 0x01, NULL, 0);

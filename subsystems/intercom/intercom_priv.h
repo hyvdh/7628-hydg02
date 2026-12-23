@@ -15,6 +15,7 @@
 #define IC_OPUS_RATE		48000	/* opus 内部时钟恒 48k */
 #define IC_OPUS_CH		1
 #define IC_FRAME		960	/* 20ms @48k */
+#define TXQ_CAP			150	/* TX 队列深度 ~3s @20ms */
 #define IC_BITRATE		16000	/* 8-32k 联调可调 */
 #define IC_MAX_DECODE		5760	/* 120ms @48k 解码上限 */
 #define IC_CAP_PERIOD		1024	/* 与播放一致 (gdma 约束) */
@@ -72,6 +73,7 @@ struct ic_session {
 	uint64_t start_ms;
 	volatile int got_first_rx;
 	volatile uint64_t last_play_ms;	/* AEC 抑制: 最近下行播放时刻 */
+	volatile int aes_cnt;		/* AES 触发: 连续过阈帧计数 */
 
 	/* 推流 (采集线程私有) */
 	struct rtsp_conn push_c;

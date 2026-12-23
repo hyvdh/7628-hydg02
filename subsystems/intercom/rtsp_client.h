@@ -37,6 +37,7 @@ int rtsp_read_rtp(struct rtsp_conn *c, uint8_t *rtp_buf, size_t cap,
 
 /* 发送 interleaved RTP (channel 0) */
 int rtsp_write_rtp(struct rtsp_conn *c, const uint8_t *pkt, size_t len);
+void rtsp_set_nonblock(struct rtsp_conn *c);
 
 void rtsp_close(struct rtsp_conn *c);
 
