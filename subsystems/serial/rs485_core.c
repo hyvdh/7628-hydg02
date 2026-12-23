@@ -12,6 +12,13 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/ioctl.h>
+
+/* CH9437 transport ioctls */
+#define CHDEV_IOC_MAGIC 'C'
+#define CHDEV_IOC_SET_BAUD _IOW(CHDEV_IOC_MAGIC, 3, unsigned int)
+#define CHDEV_IOC_FLUSH    _IO(CHDEV_IOC_MAGIC, 4)
+#define CHDEV_IOC_TX_DRAIN _IO(CHDEV_IOC_MAGIC, 5)
 #include <poll.h>
 #include <termios.h>
 
@@ -43,6 +50,15 @@ int rs485_open_channel(int ch_id)
         printf("rs485: open %s failed: %s\n", ch[ch_id].dev, strerror(errno));
         return -1;
     }
+
+    /* CH9437 是 SPI 桥接字符设备, termios 不生效 —
+     * 必须用驱动 ioctl 设置波特率 (与 rs485_test/n32 一致) */
+    {
+        unsigned int baud_val = (unsigned int)ch[ch_id].p.baud;
+        if (ioctl(ch[ch_id].fd, CHDEV_IOC_SET_BAUD, &baud_val) < 0)
+            printf("rs485: set_baud ioctl failed: %s\n", strerror(errno));
+    }
+    ioctl(ch[ch_id].fd, CHDEV_IOC_FLUSH);
 
     tcgetattr(ch[ch_id].fd, &tio);
     cfmakeraw(&tio);
@@ -79,12 +95,16 @@ int rs485_modbus_txn(int ch_id, const uint8_t *req, int req_len,
     int deadline = 200;     /* 200ms: 设备离线时 4 组读取总阻塞 < 1s */
 
     if (rs485_open_channel(ch_id) != 0) return -1;
+    ioctl(ch[ch_id].fd, CHDEV_IOC_FLUSH);
     tcflush(ch[ch_id].fd, TCIOFLUSH);
 
     if (write(ch[ch_id].fd, req, req_len) != req_len) {
         printf("rs485: writefailed: %s\n", strerror(errno));
         return -1;
     }
+    /* GPIO 方向 (485-2): 等物理发送完 + 立即切接收 —
+     * poll 100ms 延迟导致错过从站应答的修复 */
+    ioctl(ch[ch_id].fd, CHDEV_IOC_TX_DRAIN);
 
     pfd.fd = ch[ch_id].fd;
     pfd.events = POLLIN;

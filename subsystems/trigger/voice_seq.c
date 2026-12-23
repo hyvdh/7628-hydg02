@@ -1,8 +1,11 @@
 /*
  * voice_seq.c - 语音+LED同步播放序列
  *
- * 上电 5 秒自动开始: 逐个播放 3 个 WAV + 同步显示对应文字
- * 每个之间间隔 2 秒, 播完第 3 个后发 0x22 结束指令
+ * 雷达触发: 槽位轮转, 每次触发播一个槽 (音频×2 + 匹配文字),
+ *   下一次触发播下一槽; 遇空槽/播完最后一槽后回卷第 1 槽;
+ *   警灯(N32联动)闪至该槽音频+文字同时结束即发 0x22 关闭;
+ * 手动触发: 逐槽播放全部内容, 每槽间隔 2 秒;
+ * 对讲 6.9 可抢占暂停, 断点续播 (单槽模式跨暂停保持)
  */
 #include <subsystems/audio.h>
 #include <subsystems/n32.h>
@@ -51,6 +54,8 @@ static uint64_t play_start_ms;		/* 播放开始时间(看门狗) */
 static uint64_t cooldown_until_ms;
 static uint32_t cooldown_s = SEQ_COOLDOWN_DEF_S;
 static uint8_t record_on = 1;		/* V3.1.6: 出厂默认开启 (Tag 0x45) */
+static uint8_t seq_single;		/* 雷达单槽模式: 每轮只播一个槽 */
+static uint8_t radar_next_slot = 1;	/* 雷达轮转: 下一次触发播的槽号 */
 
 /* === 6.1 单位时间次数上限 (Tag 0x43/0x44) ===
  * 固定窗口从首次实际播报开始; 按整轮实际开始计数;
@@ -146,6 +151,18 @@ static int discover_steps(void)
 		}
 	}
 	return steps;
+}
+
+/* 第一个非空槽号 (1 起); 0 = 全空 */
+static int first_nonempty(void)
+{
+	int i;
+
+	for (i = 1; i <= SEQ_MAX_STEPS; i++) {
+		if (step_stat[i - 1].has_text || step_stat[i - 1].has_voice)
+			return i;
+	}
+	return 0;
 }
 
 /* 播放第 cur_step 槽: LED 槽位文字 + 匹配槽位音频 ×2
@@ -335,17 +352,24 @@ static void voice_seq_pump(void)
 			if (sys_ms() - play_start_ms < step_hold_ms)
 				break;
 
-			/* 标记本步完成 */
-			if (cur_step >= 1 && cur_step <= SEQ_MAX_STEPS) {
-				step_stat[cur_step - 1].text_done = 1;
-				step_stat[cur_step - 1].voice_done = 1;
-			}
-			printf("voiceseq: %d done%s\n", cur_step,
-			       step_has_audio ? "" : " (led only)");
+		/* 标记本步完成 */
+		if (cur_step >= 1 && cur_step <= SEQ_MAX_STEPS) {
+			step_stat[cur_step - 1].text_done = 1;
+			step_stat[cur_step - 1].voice_done = 1;
+		}
+		printf("voiceseq: %d done%s\n", cur_step,
+		       step_has_audio ? "" : " (led only)");
+		if (cur_step >= seq_steps) {
+			/* 最后一步: 直接进确认 (无尾间隔),
+			 * 音频+文字一结束即发 0x22 关警灯 */
+			confirm_start_ms = sys_ms();
+			phase = PH_CONFIRM;
+		} else {
 			phase = PH_GAP;
 			gap_end_ms = sys_ms() + SEQ_GAP_MS;
 		}
-		break;
+	}
+	break;
 
 	case PH_GAP:
 		if (sys_ms() >= gap_end_ms) {
@@ -444,7 +468,7 @@ static void voice_seq_pump(void)
 				fp = fopen(IC_BP_PATH, "r");
 				if (fp) {
 					struct seq_breakpoint bp;
-					unsigned t = 0, e = 0, p = 0;
+					unsigned t = 0, e = 0, p = 0, s = 0;
 					char line[32];
 
 					while (fgets(line, sizeof(line), fp)) {
@@ -460,6 +484,8 @@ static void voice_seq_pump(void)
 							e = v;
 						else if (!strcmp(key, "policy"))
 							p = v;
+						else if (!strcmp(key, "single"))
+							s = v;
 					}
 					fclose(fp);
 					if (t < SEQ_MAX_STEPS && e < 65535) {
@@ -467,6 +493,7 @@ static void voice_seq_pump(void)
 						bp.elapsed_s = (uint16_t)e;
 						resume_policy_saved =
 							(uint8_t)p;
+						seq_single = s ? 1 : 0;
 						printf("voiceseq: boot auto-resume (bp=%u+%us)\n",
 						       t, e);
 						resume_core((uint8_t)p, &bp,
@@ -620,12 +647,43 @@ int voice_seq_try_start(uint8_t source)
 		printf("voiceseq: no content, skip\n");
 		return -1;
 	}
-	printf("voiceseq: start (src=%u, %d steps)\n", source, seq_steps);
+
+	/* 起始槽: 第一个非空槽 (跳过空前部) */
+	{
+		int first = first_nonempty();
+
+		if (first < 1) {
+			printf("voiceseq: no content, skip\n");
+			return -1;
+		}
+		if (source == TRIGGER_RADAR) {
+			/* 雷达轮转: 每次触发播一个槽 (音频+匹配文字),
+			 * 下一次触发播下一槽; 遇空槽或播完最后一槽后
+			 * 回卷到第 1 个非空槽重新开始 */
+			int slot = radar_next_slot;
+
+			if (slot < 1 || slot > SEQ_MAX_STEPS ||
+			    (!step_stat[slot - 1].has_text &&
+			     !step_stat[slot - 1].has_voice))
+				slot = first;	/* 空槽: 回卷 */
+			seq_single = 1;
+			seq_steps = slot;
+			cur_step = slot;
+			radar_next_slot =
+				(slot >= SEQ_MAX_STEPS) ? 1 : slot + 1;
+			printf("voiceseq: start (src=radar, slot %d, next %d)\n",
+			       slot, radar_next_slot);
+		} else {
+			seq_single = 0;
+			cur_step = first;
+			printf("voiceseq: start (src=manual, slots %d..%d)\n",
+			       first, seq_steps);
+		}
+	}
 	pending_led_step = 0;
 	pending_end = 0;
 	confirm_audio_pending = 0;
 	phase = PH_PLAYING;
-	cur_step = 1;
 	play_step();
 
 	/* 实际开始: 计数窗口 + 播报开始记录 (6.1.2) */
@@ -644,8 +702,8 @@ static void ic_bp_save(uint8_t policy, const struct seq_breakpoint *bp)
 	fp = fopen(IC_BP_PATH, "w");
 	if (!fp)
 		return;
-	fprintf(fp, "track=%u\nelapsed=%u\npolicy=%u\n",
-		bp->track, bp->elapsed_s, policy);
+	fprintf(fp, "track=%u\nelapsed=%u\npolicy=%u\nsingle=%u\n",
+		bp->track, bp->elapsed_s, policy, seq_single);
 	fclose(fp);
 }
 
@@ -753,6 +811,29 @@ static int resume_core(uint8_t policy, const struct seq_breakpoint *bp,
 	if (track_1based > seq_steps)
 		track_1based = seq_steps;	/* 曲目被删: 退到最后 */
 
+	if (seq_single) {
+		/* 雷达单槽模式: 本轮只含断点所在槽,
+		 * 恢复即继续该槽 (0x00 断点续播, 其余策略该槽从头) */
+		int slot = bp->track + 1;
+
+		if (slot < 1 || slot > SEQ_MAX_STEPS ||
+		    (!step_stat[slot - 1].has_text &&
+		     !step_stat[slot - 1].has_voice)) {
+			/* 槽内容已删/异常: 回退第一个非空槽 */
+			slot = first_nonempty();
+			skip_s = 0;
+		} else if (policy != 0x00) {
+			skip_s = 0;
+		}
+		if (slot < 1) {
+			phase = PH_IDLE;
+			ic_bp_clear();
+			return 1;	/* 内容已清空: 无可恢复 */
+		}
+		track_1based = slot;
+		seq_steps = slot;
+	}
+
 	pending_led_step = 0;
 	pending_end = 0;
 	confirm_audio_pending = 0;
@@ -814,6 +895,8 @@ void voice_seq_factory_reset(void)
 	cooldown_s = SEQ_COOLDOWN_DEF_S;
 	cooldown_until_ms = 0;
 	record_on = 1;
+	seq_single = 0;
+	radar_next_slot = 1;
 	win_secs = 0;
 	win_max = 0;
 	win_count = 0;

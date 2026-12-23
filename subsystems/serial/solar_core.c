@@ -5,17 +5,21 @@
  * 有效位 72 + 测量项 80~96) / 周期上报 300s + 注册首报 (83/05,
  * Tag73) / 整机断电重启 (02/0E/03, Tag 77/78/79 → 7A/7B)。
  *
- * 硬件: EPEVER Tracer 系 Modbus (站号可配, 默认 1),
- * RS485_CH_BATTERY 通道。寄存器映射:
- *   0x3100~0x310D 实时块: PV V/I/功率, 电池 V/I/功率, 负载
- *   V/I/功率, 电池/器件温度 (0.31V~0.31W~0.1℃ 单位, 见缩放)
- *   0x311A SOC, 0x3120 负载状态, 0x3201 充电阶段
- * 电量统计 (8C/8D/95/96) 寄存器各单位差异大, 默认不声明能力
- * (solar_cap_energy=1 开启 + conf 可改地址/缩放, 联调校准)。
+ * 硬件: EPEVER LS-B/VS-B/Tracer-B/Tracer-A 系 (2026-12-21 说明书),
+ * RS485_CH_BATTERY 通道, 115200bps 8N1, 站号 1。
+ * 寄存器映射 (说明书地址, 倍数 100 = 0.01 单位, 与协议 Tag 直接对齐):
+ *   PV:  0x3100(电压) 0x3101(电流) 0x3102/03(功率L/H)
+ *   负载: 0x310C(电压) 0x310D(电流) 0x310E/0F(功率L/H)
+ *   温度: 0x3110(电池) 0x3111(机内)
+ *   SOC:  0x311A
+ *   状态: 0x3201(充电设备) 0x3202(放电设备)
+ *   电池: 0x331A(电压) 0x331B/1C(电流L/H 有符号)
+ *   电量: 0x3304/05(当日用电) 0x330A/0B(总用电)
+ *         0x330C/0D(当日充电) 0x3312/13(总充电)
+ *         0x3302(当日最高V) 0x3303(当日最低V)
  *
- * 整机断电重启: 切负载输出 (0x0102 写 0) → 10s → 恢复。
- * bit32 能力位默认置 1 (机制已具备, 断电/恢复链路覆盖范围
- * 待整机验收确认 — 验收前如需收回改 solar_cap_pwr=0)。 */
+ * 整机断电重启: 写开关量 2 (地址 0x02, 功能码 05) → 10s → 恢复。
+ * bit32 能力位默认置 1 (solar_cap_pwr=0 收回)。 */
 #include <subsystems/solar.h>
 #include <subsystems/rs485.h>
 #include <subsystems/clk_sync.h>
@@ -53,25 +57,27 @@ struct solar_snap {
 	uint8_t comm;		/* Tag70: 00未识别 01正常 02通信异常 */
 	int ident_done;		/* Tag76: 首次成功读取后 1 */
 	uint64_t valid;		/* Tag72: bit0~20 有效位 */
-	uint16_t bat_v;		/* 80: 0.01V */
-	uint8_t soc;		/* 81: % */
-	uint16_t pv_v;		/* 83: 0.01V */
-	uint32_t pv_a;		/* 84: 0.01A */
-	uint16_t load_v;	/* 85: 0.01V */
-	uint32_t load_a;	/* 86: 0.01A */
-	uint32_t load_w;	/* 87: 0.01W */
-	uint8_t load_on;	/* 88: 00/01 */
-	int16_t bat_t;		/* 89: 0.01℃ */
-	int16_t ctl_t;		/* 8A: 0.01℃ */
-	uint8_t chg_stage;	/* 8B */
-	int32_t bat_a;		/* 90: 0.01A 有符号 (净充放电) */
-	uint32_t pv_w;		/* 91: 0.01W */
-	uint32_t chg_w;		/* 92: 0.01W (电池功率) */
+	uint16_t bat_v;		/* 80: 0.01V (0x331A) */
+	uint8_t soc;		/* 81: % (0x311A) */
+	uint16_t pv_v;		/* 83: 0.01V (0x3100) */
+	uint32_t pv_a;		/* 84: 0.01A (0x3101) */
+	uint16_t load_v;	/* 85: 0.01V (0x310C) */
+	uint32_t load_a;	/* 86: 0.01A (0x310D) */
+	uint32_t load_w;	/* 87: 0.01W (0x310E/0F) */
+	uint8_t load_on;	/* 88: 3202 D0 */
+	int16_t bat_t;		/* 89: 0.01℃ (0x3110) */
+	int16_t ctl_t;		/* 8A: 0.01℃ (0x3111) */
+	uint8_t chg_stage;	/* 8B: 3201 D3-D2 */
+	int32_t bat_a;		/* 90: 0.01A 有符号 (0x331B/1C) */
+	uint32_t pv_w;		/* 91: 0.01W (0x3102/03) */
+	uint32_t chg_w;		/* 92: 0.01W (无直接地址, 由 PV 功率代) */
 	/* 电量统计 (solar_cap_energy 开启时才有效位) */
-	uint64_t day_load_wh;	/* 8C */
-	uint64_t total_load_wh;	/* 8D */
-	uint64_t day_gen_wh;	/* 95 */
-	uint64_t total_gen_wh;	/* 96 */
+	uint64_t day_load_wh;	/* 8C: Wh (0x3304/05) */
+	uint64_t total_load_wh;	/* 8D: Wh (0x330A/0B) */
+	uint64_t day_gen_wh;	/* 95: Wh (0x330C/0D) */
+	uint64_t total_gen_wh;	/* 96: Wh (0x3312/13) */
+	uint16_t day_vmax;	/* 8E: 0.01V (0x3302) */
+	uint16_t day_vmin;	/* 8F: 0.01V (0x3303) */
 };
 
 static struct solar_snap snap;
@@ -87,14 +93,16 @@ static uint64_t solar_caps(void)
 	c |= (1ULL << 0) | (1ULL << 1);			/* 80 V, 81 SOC */
 	c |= (1ULL << 3) | (1ULL << 4);			/* 83 PV V, 84 PV I */
 	c |= (1ULL << 5) | (1ULL << 6) | (1ULL << 7);	/* 85~87 负载 */
-	c |= (1ULL << 8);				/* 88 负载状态 */
-	c |= (1ULL << 9) | (1ULL << 10);		/* 89/8A 温度 */
-	c |= (1ULL << 11);				/* 8B 充电阶段 */
-	c |= (1ULL << 16) | (1ULL << 17) | (1ULL << 18); /* 90/91/92 */
-	/* bit2 充电电流 (82): EPEVER 只有净电池电流 (90), 不得冒充 → 不声明 */
+	c |= (1ULL << 8);				/* 88 负载状态 (3202 D0) */
+	c |= (1ULL << 9) | (1ULL << 10);		/* 89/8A 温度 (0x3110/11) */
+	c |= (1ULL << 11);				/* 8B 充电阶段 (3201 D3-D2) */
+	c |= (1ULL << 16) | (1ULL << 17);		/* 90 电池电流, 91 PV功率 */
+	/* bit2 (82 充电电流): 说明书无独立充电电流寄存器, 不声明 */
+	/* bit18 (92 电池充电功率): 说明书无直接地址, 暂不声明 */
 	if (conf_get_bool("solar_cap_energy", 0))
 		c |= (1ULL << 12) | (1ULL << 13) |	/* 8C/8D 用电 */
-		     (1ULL << 19) | (1ULL << 20);	/* 95/96 发电 */
+		     (1ULL << 19) | (1ULL << 20) |	/* 95/96 发电 */
+		     (1ULL << 14) | (1ULL << 15);	/* 8E/8F 当日最高/最低V */
 	if (conf_get_bool("solar_cap_pwr", 1))
 		c |= (1ULL << 32);			/* 整机断电重启 */
 	return c;
@@ -118,24 +126,22 @@ static int solar_read_regs(uint16_t start, uint16_t qty, uint16_t *regs)
 				 regs, qty, NULL);
 }
 
-/* 0x3201 充电阶段 → Tag8B 枚举 */
+/* 0x3201 D3-D2 → Tag8B 充电阶段 (00未充电/01浮充/02提升/03均衡) */
 static uint8_t chg_stage_map(uint16_t st)
 {
-	switch (st & 0x07) {
+	switch ((st >> 2) & 0x03) {
 	case 0: return 0x00;	/* 未充电 */
 	case 1: return 0x05;	/* 浮充 */
-	case 2: return 0x02;	/* boost/Mppt → MPPT */
+	case 2: return 0x04;	/* 提升 */
 	case 3: return 0x03;	/* 均衡 */
 	default: return 0x7F;	/* 其他 */
 	}
 }
 
-/* ===== 采集一轮: 实时块 + SOC/负载/充电状态 (+ 可选电量) ===== */
+/* ===== 采集一轮: 按说明书地址逐组读 (6 事务, ~200ms×6) ===== */
 static void solar_collect(void)
 {
-	uint16_t regs[16];
-	int ps = conf_get_int("solar_power_scale", 10);	/* 0.1W→0.01W */
-	int ts = conf_get_int("solar_temp_scale", 10);	/* 0.1℃→0.01℃ */
+	uint16_t regs[8];
 	uint64_t caps = solar_caps();
 	int any = 0;
 
@@ -143,86 +149,98 @@ static void solar_collect(void)
 	snap.clock_valid = clk_time_valid();
 	snap.collect_ms = snap.clock_valid ? clk_wall_ms() : 0;
 
-	/* 实时块 0x3100~0x310D (14 寄存器, 一次事务) */
-	if (solar_read_regs(0x3100, 14, regs) == 0) {
-		uint32_t pw, lw, cw;
-
-		snap.pv_v = regs[0];
+	/* PV: 0x3100~0x3103 (电压/电流/功率L/H, 倍数100 = 0.01V/A/W 直接) */
+	if (solar_read_regs(0x3100, 4, regs) == 0) {
+		snap.pv_v = regs[0];			/* Tag83: 0.01V */
 		if (caps & (1ULL << 3)) snap.valid |= 1ULL << 3;
-		snap.pv_a = regs[1];
+		snap.pv_a = regs[1];			/* Tag84: 0.01A */
 		if (caps & (1ULL << 4)) snap.valid |= 1ULL << 4;
-		pw = ((uint32_t)regs[3] << 16) | regs[2];
-		snap.pv_w = pw * (uint32_t)ps;
+		snap.pv_w = ((uint32_t)regs[3] << 16) | regs[2]; /* Tag91: 0.01W */
 		if (caps & (1ULL << 17)) snap.valid |= 1ULL << 17;
-		snap.bat_v = regs[4];
-		if (caps & (1ULL << 0)) snap.valid |= 1ULL << 0;
-		snap.bat_a = (int32_t)(int16_t)regs[5];
-		if (caps & (1ULL << 16)) snap.valid |= 1ULL << 16;
-		cw = ((uint32_t)regs[7] << 16) | regs[6];
-		snap.chg_w = cw * (uint32_t)ps;
-		if (caps & (1ULL << 18)) snap.valid |= 1ULL << 18;
-		snap.load_v = regs[8];
+		any = 1;
+	}
+
+	/* 负载: 0x310C~0x310F (电压/电流/功率L/H) */
+	if (solar_read_regs(0x310C, 4, regs) == 0) {
+		snap.load_v = regs[0];			/* Tag85: 0.01V */
 		if (caps & (1ULL << 5)) snap.valid |= 1ULL << 5;
-		snap.load_a = regs[9];
+		snap.load_a = regs[1];			/* Tag86: 0.01A */
 		if (caps & (1ULL << 6)) snap.valid |= 1ULL << 6;
-		lw = ((uint32_t)regs[11] << 16) | regs[10];
-		snap.load_w = lw * (uint32_t)ps;
+		snap.load_w = ((uint32_t)regs[3] << 16) | regs[2]; /* Tag87: 0.01W */
 		if (caps & (1ULL << 7)) snap.valid |= 1ULL << 7;
-		snap.bat_t = (int16_t)regs[12] * (int16_t)ts;
+		any = 1;
+	}
+
+	/* 温度: 0x3110~0x3111 (电池/机内, 倍数100 = 0.01℃ 有符号) */
+	if (solar_read_regs(0x3110, 2, regs) == 0) {
+		snap.bat_t = (int16_t)regs[0];		/* Tag89: 0.01℃ */
 		if (caps & (1ULL << 9)) snap.valid |= 1ULL << 9;
-		snap.ctl_t = (int16_t)regs[13] * (int16_t)ts;
+		snap.ctl_t = (int16_t)regs[1];		/* Tag8A: 0.01℃ */
 		if (caps & (1ULL << 10)) snap.valid |= 1ULL << 10;
 		any = 1;
 	}
+
+	/* SOC: 0x311A (倍数1, 0~100%) */
 	if (solar_read_regs(0x311A, 1, regs) == 0) {
 		snap.soc = regs[0] <= 100 ? (uint8_t)regs[0] : 100;
 		if (caps & (1ULL << 1)) snap.valid |= 1ULL << 1;
 		any = 1;
 	}
-	if (solar_read_regs(0x3120, 1, regs) == 0) {
-		snap.load_on = regs[0] ? 1 : 0;
+
+	/* 设备状态: 0x3201(充电) + 0x3202(放电), 2 寄存器 */
+	if (solar_read_regs(0x3201, 2, regs) == 0) {
+		snap.chg_stage = chg_stage_map(regs[0]);	/* Tag8B */
+		if (caps & (1ULL << 11)) snap.valid |= 1ULL << 11;
+		snap.load_on = (regs[1] & 0x01) ? 1 : 0;	/* Tag88: 3202 D0 */
 		if (caps & (1ULL << 8)) snap.valid |= 1ULL << 8;
 		any = 1;
 	}
-	if (solar_read_regs(0x3201, 1, regs) == 0) {
-		snap.chg_stage = chg_stage_map(regs[0]);
-		if (caps & (1ULL << 11)) snap.valid |= 1ULL << 11;
+
+	/* 电池: 0x331A(电压) + 0x331B/1C(电流L/H 有符号) */
+	if (solar_read_regs(0x331A, 3, regs) == 0) {
+		snap.bat_v = regs[0];			/* Tag80: 0.01V */
+		if (caps & (1ULL << 0)) snap.valid |= 1ULL << 0;
+		snap.bat_a = (int32_t)(((uint32_t)regs[2] << 16) |
+					regs[1]);	/* Tag90: 0.01A 有符号 */
+		if (caps & (1ULL << 16)) snap.valid |= 1ULL << 16;
 		any = 1;
 	}
-	/* 电量统计 (默认关, 地址/缩放 conf 可调) */
-	if (conf_get_bool("solar_cap_energy", 0)) {
-		int es = conf_get_int("solar_energy_scale", 100); /* 0.1kWh→Wh */
 
-		if (solar_read_regs((uint16_t)conf_get_int("solar_reg_day_gen",
-							   0x330A), 2,
-				    regs) == 0) {
-			snap.day_gen_wh = ((uint64_t)regs[1] << 16 | regs[0]) *
-					  (uint64_t)es;
-			snap.valid |= 1ULL << 19;
-			any = 1;
-		}
-		if (solar_read_regs((uint16_t)conf_get_int("solar_reg_total_gen",
-							   0x3316), 2,
-				    regs) == 0) {
-			snap.total_gen_wh = ((uint64_t)regs[1] << 16 | regs[0]) *
-					    (uint64_t)es;
-			snap.valid |= 1ULL << 20;
-			any = 1;
-		}
-		if (solar_read_regs((uint16_t)conf_get_int("solar_reg_day_load",
-							   0x3312), 2,
-				    regs) == 0) {
-			snap.day_load_wh = ((uint64_t)regs[1] << 16 | regs[0]) *
-					   (uint64_t)es;
+	/* 电量统计 (solar_cap_energy=1 开启, 说明书地址, 倍数100 kWh→Wh×10) */
+	if (conf_get_bool("solar_cap_energy", 0)) {
+		uint64_t es = 10;			/* 0.1kWh→Wh: ×10 */
+
+		/* 当日用电: 0x3304/05 */
+		if (solar_read_regs(0x3304, 2, regs) == 0) {
+			snap.day_load_wh = ((uint64_t)regs[1] << 16 | regs[0]) * es;
 			snap.valid |= 1ULL << 12;
 			any = 1;
 		}
-		if (solar_read_regs((uint16_t)conf_get_int("solar_reg_total_load",
-							   0x3318), 2,
-				    regs) == 0) {
-			snap.total_load_wh = ((uint64_t)regs[1] << 16 | regs[0]) *
-					     (uint64_t)es;
+		/* 总用电: 0x330A/0B */
+		if (solar_read_regs(0x330A, 2, regs) == 0) {
+			snap.total_load_wh = ((uint64_t)regs[1] << 16 | regs[0]) * es;
 			snap.valid |= 1ULL << 13;
+			any = 1;
+		}
+		/* 当日充电(发电): 0x330C/0D */
+		if (solar_read_regs(0x330C, 2, regs) == 0) {
+			snap.day_gen_wh = ((uint64_t)regs[1] << 16 | regs[0]) * es;
+			snap.valid |= 1ULL << 19;
+			any = 1;
+		}
+		/* 总充电(发电): 0x3312/13 */
+		if (solar_read_regs(0x3312, 2, regs) == 0) {
+			snap.total_gen_wh = ((uint64_t)regs[1] << 16 | regs[0]) * es;
+			snap.valid |= 1ULL << 20;
+			any = 1;
+		}
+		/* 当日最高/最低电池电压: 0x3302/0x3303 */
+		if (solar_read_regs(0x3302, 2, regs) == 0) {
+			snap.day_vmax = regs[0];	/* Tag8E: 0.01V */
+			snap.day_vmin = regs[1];	/* Tag8F: 0.01V */
+			/* bit14/15 能力位 (可选) */
+			if (caps & (1ULL << 14)) snap.valid |= 1ULL << 14;
+			if (caps & (1ULL << 15)) snap.valid |= 1ULL << 15;
 			any = 1;
 		}
 	}
@@ -304,6 +322,8 @@ static void build_data_tlv(struct tlv_writer *w, uint8_t proj)
 	if (snap.valid & (1ULL << 18)) add_be32(w, 0x92, snap.chg_w);
 	if (snap.valid & (1ULL << 19)) add_be64(w, 0x95, snap.day_gen_wh);
 	if (snap.valid & (1ULL << 20)) add_be64(w, 0x96, snap.total_gen_wh);
+	if (snap.valid & (1ULL << 14)) add_be16(w, 0x8E, snap.day_vmax);
+	if (snap.valid & (1ULL << 15)) add_be16(w, 0x8F, snap.day_vmin);
 	(void)tm;
 }
 
@@ -431,14 +451,15 @@ static int pwr_state_load(uint64_t *task)
 	return 0;
 }
 
+/* 负载输出控制: 说明书开关量地址 2 (功能码 05 写线圈, 0=关 1=开) */
 static int pwr_load_ctl(int on)
 {
 	uint8_t req[8], resp[32];
-	uint16_t reg = (uint16_t)conf_get_int("solar_load_reg", 0x0102);
 	int req_len, resp_len;
 
-	req_len = modbus_build_write_single(EPEVER_ADDR, reg,
-					    on ? 0x0001 : 0x0000,
+	req_len = modbus_build_write_single(EPEVER_ADDR,
+					    2,		/* 开关量地址 2 */
+					    on ? 0xFF00 : 0x0000,
 					    req, sizeof(req));
 	if (req_len < 0)
 		return -1;
